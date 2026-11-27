@@ -298,7 +298,7 @@ def parse_codex_raw(path: Path, mtime: float) -> dict[str, Any] | None:
                     cleaned = clean_user_text(txt)
                     if cleaned:
                         ev.append(("user", cleaned))
-                elif role == "assistant":
+                elif role == "assistant" and pl.get("phase") != "commentary":
                     ev.append(("assistant", txt))
             elif typ == "event_msg":
                 et = pl.get("type")
@@ -306,7 +306,7 @@ def parse_codex_raw(path: Path, mtime: float) -> dict[str, Any] | None:
                     cleaned = clean_user_text(str(pl["message"]))
                     if cleaned and not SYSTEM_MSG_RE.search(cleaned):
                         ev.append(("user", cleaned))
-                elif et == "agent_message" and pl.get("message"):
+                elif et == "agent_message" and pl.get("phase") != "commentary" and pl.get("message"):
                     ev.append(("assistant", str(pl["message"]).strip()))
         return ev
 

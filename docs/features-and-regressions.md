@@ -18,6 +18,7 @@
 | `20261127-cert-and-ac-desktop-02` | 2026-11-27 10:17 +08:00 | `build-app.sh` 默认改用本地固定证书 `TodoNotch Local Dev` 签名，同步更新 `/Applications/TodoNotch.app` 后验证重编译免重授权；`DesktopNavigationRules.decideRows` 修复 ID 前缀重叠（早午班/晚班）误判多候选问题 | `AC-DESKTOP-02` | 用户确认固定签名并实机复验 `AC-DESKTOP-02` | macOS arm64，`/Applications/TodoNotch.app`（`PID 17023`） | `DesktopNavigationTests` 8/8 通过；Antigravity 普通会话页点击早午班 14:31 实测打开 `/sidecars/x-ai-vertical-daily?q=x-ai-vertical-daily`（OSLog 与 `audit_logs id=28` 均为 `opened`） |
 | `20261127-codex-scheduled-tasks` | 2026-11-27 11:12 +08:00 | 补全 Codex 近 7 天多条运行历史、`in_progress`/`cancelled` 状态映射、`NULLIF` 空摘要回退与 TOML 单引号/行尾注释解析，新增 `testCodexScheduledTaskDiscoveryAndDBRuns`、`testCodexScheduledTaskSpecExtractionAndFallbacks` | `AC-06`, `AC-07`, `AC-DESKTOP-01`, `AC-DESKTOP-02` | 完善 Codex 定时任务功能与测试，并完成真机全链路验收 | macOS arm64，`/Applications/TodoNotch.app`（`PID 34669`） | 15/15 定向单测与 Release 打包签名通过；实机自动发现 `codex:automation`、空态及历史桌面深链均 `accepted` 唤起 `com.openai.codex`，运行中停止干净落为 `stopped` 并保留会话 `01a21afc-16ba-77f1-be2a-fe2d9ef92e4d`（原线程忙时自动 fork），`automation.toml` 零修改 |
 | `20261127-todo-completion-polling` | 2026-11-27 12:00 +08:00 | 新增每 5 分钟后台轮询与多 CLI 回退链（`codex → claude → pi → opencode → cursor → grok → qoder → antigravity`）只读核验未完成待办，基于证据指纹去重并仅在高置信整条闭环时安全写回 `每日待办.md` | `F-BASE-02`, `AC-09` | 用户要求每 5 分钟轮询检查「未完成」列表中是否已有实际完成的条目并更新状态 | macOS arm64，`/Applications/TodoNotch.app`（`PID 55420`） | 5/5 定向单测（`testTodoCompletion*` 等）与 `scan_todos.py --self-test` 通过；实机 `/Applications/TodoNotch.app` 触发 `codex exec --ephemeral -s read-only` 核验 16 条有更新的待办并持久化指纹，无变更零调用，未误标复合待办 |
+| `20261127-scan-codex-commentary` | 2026-11-27 13:47 +08:00 | 修复 Codex 原始会话补读把进度消息写成答复 | `F-BASE-01` | 本地真实入口故障复查 | `59546bc` 加本地修复，macOS arm64 / Python 3.12.13 | 改前仅有进度的真实会话答复 106 字符，改后为空；已完成会话的答复哈希一致 |
 
 ---
 
@@ -27,6 +28,8 @@
 |---|---|---|---|---|
 | `F-BASE-01` | [scan_todos.py](../scan_todos.py) | 优先读 Lmemory 会话摘录 + 截断/未同步会话原始日志末段补读（`ASK_CLIP=2000`, `ANSWER_CLIP=2500`）；首次 7 天建池、此后按 `state.json` 增量扫描；支持 `--sync-lmemory`、`--out`、`--commit`、`--notify` | ① 曾因 `ASK_CLIP=400` 与只看末轮空回复漏掉 GEO 报告挂起待办（`82252200`）；② 曾因 `TAIL_BYTES=320KB` 漏抓长工具链会话；③ 曾因 `glob` 顺序覆盖跨天摘录 | `python3 scan_todos.py --self-test`（2026-11-24 `SELF_TEST_OK`） |
 | `F-BASE-02` | `TodoNotch.app`（[Sources/TodoNotch/main.swift](../Sources/TodoNotch/main.swift)） | 原生 Swift 应用，监听 `每日待办.md` 与 `.trigger`，勾选复选框直接写回原文件；开机自启 `local.libo.todo-notch.plist` | ① 曾因 `y` 偏移下探遮挡应用标题栏；② 曾因 `earWidth=96` 遮挡右侧菜单栏图标；现已修正为 `y=frame.maxY-notchHeight`、`earWidth=28` | `swiftc -O ...` 编译通过 + `launchctl` 加载运行（2026-11-24） |
+
+`F-BASE-01` Codex 补读回归：用日常扫描命令 `python3 scan_todos.py --out <临时目录>/scan.json`。在 `source: raw-tail` 的会话里，只含 `commentary` 的最后一轮应保留问题且答复为空。有 `final_answer` 的对照会话应保留最终答复。旧式 `event_msg.agent_message` 中显式标记的 `commentary` 同样排除。
 
 ---
 

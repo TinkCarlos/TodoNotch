@@ -13,6 +13,7 @@
 | `20261126-completion-toast` | 2026-11-26 13:24 +08:00 | 核对成功事件的横幅图标调整，事件契约沿用现有定义 | API-LOCAL-01 | 用户要求完成时去掉截图中的机器人表情 | macOS arm64 本地开发版 | 已核对通知入口与路由 |
 | `20261126-search-replace` | 2026-11-26 14:00 +08:00 | Antigravity 搜索框以辅助功能接口替换整个查询值 | API-LOCAL-DISPATCH | 干净版复验出现查询拼接 | `e923f63` 加本次修复，macOS arm64 | 14:31 真实记录连续三次打开指定详情 |
 | `20261126-desktop-navigation-feedback` | 2026-11-26 21:35 +08:00 | 按来源返回可区分的桌面导航终态，Antigravity 增加中英文空结果和多候选保护 | API-LOCAL-DISPATCH | AC-DESKTOP-02 回归整改 | macOS arm64 本地源码 | 编译与定向单测通过，桌面待验 |
+| `20261127-scan-codex-commentary` | 2026-11-27 13:47 +08:00 | 核对扫描命令及导出字段，修正 Codex 日志补读的答复识别 | F-BASE-01；事件投递和外部接口契约无变化 | 本地真实入口故障复查 | `59546bc` 加本地修复，macOS arm64 | 同一命令、同一真实日志前后读回通过 |
 
 ---
 
@@ -74,6 +75,8 @@ TodoNotch 为**纯本地 macOS 原生桌面应用**，不暴露公网 HTTP 监�
 | WorkBuddy 定时任务 | `~/.workbuddy/workbuddy.db`、`~/.workbuddy-ai/workbuddy.db` | `SQLITE_OPEN_READONLY` + `busy_timeout=1000` | `automations.*`（`deleted_at IS NULL`）、`automation_runs.*` |
 | ZCode 定时任务 | `~/.zcode/cli/db/db.sqlite`、`~/.zcode/v2/{automations,scheduled-tasks,bot-config.v3}.json`、`~/.zcode/automations/*.json` | `SQLITE_OPEN_READONLY` + 只读 JSON | `workflow_definition`、`workflow_run` 及 JSON 定时任务字段 |
 | Lmemory 健康页 | `<Vault>/90 系统文件/自动化/夜间维护.md` | 只读 frontmatter | `nightly`, `nightly_at`, `lane` |
+
+`scan_todos.py` 补读 Codex 原始会话时，跳过 `response_item` 和旧式 `event_msg.agent_message` 中标明为 `commentary` 的助手进度消息。某轮还没有答复时，导出的 `tail_turns[].answer` 为空字符串。最终答复和没有 `phase` 字段的旧式答复沿用原有读取规则。
 
 ## 5. 手动执行和桌面定位（API-LOCAL-DISPATCH）
 

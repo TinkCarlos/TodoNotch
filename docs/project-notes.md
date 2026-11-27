@@ -18,6 +18,7 @@
 | `20261127-codex-scheduled-tasks` | 2026-11-27 11:12 +08:00 | 补全 Codex 定时任务近 7 天多条运行历史采集、`in_progress`/`cancelled` 等状态映射、`NULLIF` 空摘要回退标题，以及 `Watchers`/`TodoDispatcher` 单引号与行尾注释 TOML 解析，并新增两项 Codex 定时任务定向单测 | `Watchers`、`TodoDispatcher`、`CoreTests` | 核查并完善 Codex 定时任务功能与定向测试，并完成真实 Codex 任务全链路实机验收 | macOS arm64，`/Applications/TodoNotch.app`（`PID 34669`） | 15/15 定向单测通过；实机自动发现 `codex:automation`（`查看最新的热点新闻`）、空记录与历史记录桌面跳转均 `accepted` 唤起 `com.openai.codex`，卡片启停冲突自动派生 `[TodoNotch] 查看最新的热点新闻 11:10`（`01a21afc-16ba-77f1-be2a-fe2d9ef92e4d`）并干净落为 `stopped`，`automation.toml` SHA-256 零变化 |
 
 | `20261127-todo-completion-polling` | 2026-11-27 12:00 +08:00 | 新增「未完成」列表每 5 分钟（及手动刷新）增量后台轮询与多 CLI 自动回退语义核验（`TodoCompletionPoller` + `AppViewModel` + `scan_todos.py` 防噪标记 + 中英轻提示），确认整条完全闭环后按 `todoKey` 安全写回 `每日待办.md` | `TodoCompletionPoller`、`AppViewModel`、`Localization`、`scan_todos.py`、`CoreTests` | 用户反馈部分待办实际已完成但面板仍显示未完成，需每 5 分钟自动核验并消项 | macOS arm64，`/Applications/TodoNotch.app`（`PID 55420`） | 5/5 定向单测与 `scan_todos.py --self-test` 通过；Release `TodoNotch.app`（`5.0M`）构建签名并重启实机验证，首轮拉起只读 `codex exec` 核验 16 条变更待办并落盘指纹（`app_settings.todo_poll_fingerprints`），复合未闭环条目零误标 |
+| `20261127-scan-codex-commentary` | 2026-11-27 13:47 +08:00 | 日常扫描补读 Codex 日志时排除进度消息，保留未回复状态 | F-BASE-01，`scan_todos.py` | 本地真实入口故障复查 | `59546bc` 加本地修复，macOS arm64 | 真实进度和最终答复样本通过，留存脱敏前后结果；未替换已安装应用 |
 
 ---
 
@@ -60,6 +61,7 @@
   - 开机自启：`~/Library/LaunchAgents/local.libo.todo-notch.plist`
   - 扫描脚本：`<repo-root>/scan_todos.py`（已内置于 `.app/Contents/Resources/scan_todos.py`）
   - 定时任务：`~/.gemini/config/sidecars/daily-todo-reminder/sidecar.json`
+- **扫描诊断**：用 `python3 scan_todos.py --out <临时目录>/scan.json` 从真实会话读取并导出，在检查 Codex 最后一轮时对照日志事件类型和导出的 `answer`。单独使用 `--out` 只写指定的输出文件。
 - **故障恢复**：应用日志写入 `~/Library/Logs/todo-notch.log`（脱敏）；若 SQLite 损坏，自动备份损坏库并重建空库（原有 Agent 定时任务与 `每日待办.md` 均不受损，重启后 10 秒内自动重新发现）。
 
 ## Agent 桌面集成
