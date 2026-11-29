@@ -25,6 +25,7 @@
 | `20261129-agy-running-log` | 2026-11-29 17:11 +08:00 | Antigravity 定时任务兼顾 `Triggering command` 与异步 `agentapi new-conversation` 启动后的 `brain/<conversationId>/.../transcript.jsonl` 实时在途判定（在途期间暂缓产出完成事件，`Shutting down`/`Scheduler started` 或超过 10 分钟静默自动解除）；修复定时任务列表行被已被新定时运行超越的旧 `todo_dispatches` 徽标覆盖及外部运行中不显示 `运行中` 徽标的问题；空配置用例改查 `failureCode` | AC-RETRY-04、AC-08、AC-09 | 2026-11-29 审查修复与 17:00 晚班实机验收 | 本地 Release `/Applications/TodoNotch.app`（`PID 38387`），macOS arm64 | 4 组测试 83/83 通过；17:00:09 晚班会话 bd7f72a7 触发后 17:00:26–17:08:14 全程准确保持 running 且零提前误报，17:08:26 收尾后自动恢复 success 并写入完成事件。`x-ai-vertical-daily-evening` 左侧竖条变天蓝，点击播放提示「任务正在执行」且零新增派发，完成事件为 `11-29 17:00 执行完成`（顶部胶囊因库内 8 条未读 `attention` 按 `AC-02` 优先级保持琥珀色） |
 | 20261129-todo-cross-session | 2026-11-29 16:18 +08:00 | 同轮进行消项、进行中注记和新项目发现 | F-BASE-01 / F-BASE-02 | 用户确认三项 A 规则 | macOS arm64，本地工作区 | 46 项 Swift 和 Python 自测通过，独立复查 PASS，签名安装与启动/手动轮询实测通过 |
 | 20261129-codex-todo-feedback | 2026-11-29 | 待办运行状态及 Codex 原会话跳转反馈 | 普通待办 | Codex 待办执行状态与锁提示 | macOS 本地 | 定向测试结果见下文 |
+| `20261129-unread-attention-clear` | 2026-11-29 17:38 +08:00 | `SQLiteStore.listUnreadAlertEvents` 统一全表查询未读 `missed`/`error`/`attention`（突破 80 条缓存截断）并作为 `unreadAlertEvents` 与 `RobotStateMachine` 的唯一数据源；未完成页告警区新增琥珀色 `attention` 卡片、单条已阅及顶部「全部已阅」按钮，顶栏告警胶囊直达未完成页 | AC-02、AC-UI-20261127 | 修复未读 `attention` 无已读入口导致顶部胶囊常驻卡在琥珀色 | 本地 Release `/Applications/TodoNotch.app`（`PID 1060`），macOS arm64 | 4 组测试 84/84 通过；实机点击单条打勾（`8 → 7`）与「全部已阅」（`7 → 0`）后胶囊恢复蓝紫工作量脸，启动「每日 9 点跨项目待办提醒」期间顶部胶囊与面板头部机器人均变天蓝，停止后回归蓝紫 |
 
 ---
 

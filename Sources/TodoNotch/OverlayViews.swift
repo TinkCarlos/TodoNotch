@@ -95,7 +95,7 @@ struct NotchPillView: View {
                     .monospacedDigit()
                     .lineLimit(1)
                     .minimumScaleFactor(0.6)
-                    .foregroundColor(vm.unreadAlertEvents.isEmpty ? ThemeA.amber : ThemeA.coralRed)
+                    .foregroundColor(vm.hasUnreadSevereAlerts ? ThemeA.coralRed : ThemeA.amber)
                     .contentTransition(reduceMotion ? .identity : .numericText())
             } else {
                 Image(systemName: "checkmark")
@@ -497,7 +497,8 @@ struct MainOverlayView: View {
 
             HStack(spacing: 5) {
                 statChip(icon: "exclamationmark.triangle.fill", count: vm.unreadAlertEvents.count,
-                         name: L10n.unreadAlertsCount(lang), color: ThemeA.coralRed, tab: 0)
+                         name: L10n.unreadAlertsCount(lang),
+                         color: vm.hasUnreadSevereAlerts ? ThemeA.coralRed : ThemeA.amber, tab: 1)
                 statChip(icon: "person.fill", count: vm.personalTodosOpen.count,
                          name: L10n.personalTodosCount(lang), color: ThemeA.amber, tab: 1)
                 statChip(icon: "hammer.fill", count: vm.projectTodosOpen.count,
@@ -1206,17 +1207,53 @@ struct MainOverlayView: View {
                 VStack(alignment: .leading, spacing: 14) {
                     if !vm.unreadAlertEvents.isEmpty {
                         VStack(alignment: .leading, spacing: 7) {
-                            sectionLabel(icon: "exclamationmark.triangle.fill", title: L10n.alertsSection(lang), count: vm.unreadAlertEvents.count, color: ThemeA.coralRed)
+                            HStack {
+                                sectionLabel(
+                                    icon: "exclamationmark.triangle.fill",
+                                    title: L10n.alertsSection(lang),
+                                    count: vm.unreadAlertEvents.count,
+                                    color: vm.hasUnreadSevereAlerts ? ThemeA.coralRed : ThemeA.amber
+                                )
+                                Spacer()
+                                Button(action: {
+                                    withAnimation(reduceMotion ? nil : .easeOut(duration: 0.2)) {
+                                        vm.markAllRead()
+                                    }
+                                }) {
+                                    HStack(spacing: 4) {
+                                        Image(systemName: "checkmark.circle")
+                                            .font(.system(size: 10, weight: .semibold))
+                                        Text(L10n.markAllReadLabel(lang))
+                                            .font(.system(size: 10.5, weight: .semibold))
+                                    }
+                                    .foregroundColor(ThemeA.emerald)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 3.5)
+                                    .background(ThemeA.emerald.opacity(0.12))
+                                    .overlay(Capsule().stroke(ThemeA.emerald.opacity(0.32), lineWidth: 0.8))
+                                    .clipShape(Capsule())
+                                }
+                                .buttonStyle(TactilePressStyle())
+                                .accessibilityIdentifier("alerts-mark-all-read")
+                            }
                             ForEach(vm.unreadAlertEvents) { ev in
+                                let isAttention = ev.status == .attention
+                                let cardAccent = isAttention ? ThemeA.amber : ThemeA.coralRed
+                                let titleColor = isAttention
+                                    ? Color(red: 254/255, green: 243/255, blue: 199/255)
+                                    : Color(red: 254/255, green: 226/255, blue: 226/255)
+                                let summaryColor = isAttention
+                                    ? Color(red: 253/255, green: 211/255, blue: 77/255)
+                                    : Color(red: 252/255, green: 165/255, blue: 165/255)
                                 HStack(spacing: 9) {
                                     VStack(alignment: .leading, spacing: 2.5) {
                                         Text(L10n.displayTaskName(ev.taskName, source: ev.source, lang: lang))
                                             .font(.system(size: 12, weight: .semibold))
-                                            .foregroundColor(Color(red: 254/255, green: 226/255, blue: 226/255))
+                                            .foregroundColor(titleColor)
                                         eventRetryRelation(ev)
                                         Text(eventSummary(ev))
                                             .font(.system(size: 11))
-                                            .foregroundColor(Color(red: 252/255, green: 165/255, blue: 165/255))
+                                            .foregroundColor(summaryColor)
                                             .fixedSize(horizontal: false, vertical: true)
                                         eventRetryAction(ev)
                                     }
@@ -1274,8 +1311,8 @@ struct MainOverlayView: View {
                                 }
                                 .padding(.horizontal, 11)
                                 .padding(.vertical, 9)
-                                .background(ThemeA.coralRed.opacity(0.09))
-                                .overlay(RoundedRectangle(cornerRadius: 9).stroke(ThemeA.coralRed.opacity(0.28), lineWidth: 1))
+                                .background(cardAccent.opacity(0.09))
+                                .overlay(RoundedRectangle(cornerRadius: 9).stroke(cardAccent.opacity(0.28), lineWidth: 1))
                                 .clipShape(RoundedRectangle(cornerRadius: 9))
                             }
                         }

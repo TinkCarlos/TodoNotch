@@ -229,6 +229,7 @@ public enum L10n {
     public static func personalSection(_ lang: AppLanguage) -> String { lang == .zhHans ? "待处理" : "Action Needed" }
     public static func projectSection(_ lang: AppLanguage) -> String { lang == .zhHans ? "进行中" : "In Progress" }
     public static func markReadHelp(_ lang: AppLanguage) -> String { lang == .zhHans ? "标为已阅" : "Mark as read" }
+    public static func markAllReadLabel(_ lang: AppLanguage) -> String { lang == .zhHans ? "全部已阅" : "Mark all read" }
     public static func allClear(_ lang: AppLanguage) -> String { lang == .zhHans ? "已清空" : "All clear" }
 
     // Todo Dispatch & Conversation Tracking

@@ -24,6 +24,7 @@
 | `20261127-recovery` | 2026-11-27 18:35 +08:00 | 同派发恢复、已提交凭据选择和隔离实机启动 | 派发状态、设置持久化、真机验收 | TodoNotch-UI-Impl R9–R11 | 本地 macOS arm64 | 定向测试通过，真机待验 |
 | 20261129-todo-cross-session | 2026-11-29 16:18 +08:00 | 登记五分钟轮询、待办写入的共用锁和 09:00 接入方式 | 待办文件、定时扫描、验收入口 | 用户确认三项 A 规则 | macOS arm64，本地工作区 | 46 项 Swift 和 Python 自测通过，独立复查 PASS，签名安装与启动/手动轮询实测通过 |
 | 20261129-codex-todo-feedback | 2026-11-29 | 记录 Codex 原会话写入冲突与重试边界 | 普通待办、桌面会话入口 | Codex 待办执行状态与锁提示 | macOS 本地 | 参见功能回归记录 |
+| `20261129-unread-attention-clear` | 2026-11-29 17:38 +08:00 | 未读告警列表与机器人状态机统一读取全表未读 `missed`/`error`/`attention`，补齐告警区 `attention` 展示与一键全部已阅 | `SQLiteStore`、`AppViewModel`、`OverlayViews` | 修复未读 `attention` 卡死胶囊琥珀色 | macOS arm64，本地 Release | 84/84 测试与实机验收通过 |
 
 ---
 
@@ -31,10 +32,10 @@
 
 | 文档 | 固定路径 | 当前内部版本 |
 |---|---|---|
-| 接口与事件契约 | [docs/api.md](api.md) | `20261129-codex-todo-feedback` |
-| 本地存储与数据模型 | [docs/database.md](database.md) | `20261129-codex-todo-feedback` |
-| 项目重大注意事项 | [docs/project-notes.md](project-notes.md) | `20261129-codex-todo-feedback` |
-| 现有功能与回归清单 | [docs/features-and-regressions.md](features-and-regressions.md) | `20261129-codex-todo-feedback` |
+| 接口与事件契约 | [docs/api.md](api.md) | `20261129-unread-attention-clear` |
+| 本地存储与数据模型 | [docs/database.md](database.md) | `20261129-unread-attention-clear` |
+| 项目重大注意事项 | [docs/project-notes.md](project-notes.md) | `20261129-unread-attention-clear` |
+| 现有功能与回归清单 | [docs/features-and-regressions.md](features-and-regressions.md) | `20261129-unread-attention-clear` |
 
 ---
 

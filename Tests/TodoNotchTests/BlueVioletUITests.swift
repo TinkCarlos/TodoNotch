@@ -317,6 +317,56 @@ final class BlueVioletUITests: XCTestCase, @unchecked Sendable {
     }
 
     @MainActor
+    func testUnreadAttentionShowsInAlertsAndMarkingReadRestoresWorkloadAndRunningMood() throws {
+        let vm = try viewModel()
+        let todoFile = URL(fileURLWithPath: vm.todoMarkdownPath)
+        try FileManager.default.createDirectory(at: todoFile.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let sixTodos = (1...6).map { "- [ ] Todo \($0)" }.joined(separator: "\n")
+        try sixTodos.write(to: todoFile, atomically: true, encoding: .utf8)
+
+        // Insert two unread attention events plus 85 newer success events so the older attention sits past limit 80.
+        XCTAssertEqual(vm.store.persistEvent(RunEvent(
+            eventId: "attn-older", taskKey: "antigravity:daily", taskName: "Daily",
+            source: .antigravity, status: .attention, summary: "Old summary", occurredAt: 100, createdAt: 100
+        )), .inserted)
+        XCTAssertEqual(vm.store.persistEvent(RunEvent(
+            eventId: "attn-newer", taskKey: "antigravity:daily", taskName: "Daily",
+            source: .antigravity, status: .attention, summary: "New summary", occurredAt: 200, createdAt: 200
+        )), .inserted)
+        for idx in 1...85 {
+            let ts = Int64(300 + idx)
+            _ = vm.store.persistEvent(RunEvent(
+                eventId: "ok-\(idx)", taskKey: "antigravity:ok", taskName: "OK",
+                source: .antigravity, status: .success, summary: "Done", occurredAt: ts, createdAt: ts
+            ))
+        }
+
+        vm.reloadFromLocalState()
+        XCTAssertEqual(vm.robotPresentation.mood, .attention)
+        XCTAssertEqual(vm.unreadAlertEvents.map(\.eventId), ["attn-newer", "attn-older"])
+
+        // Single-row mark read clears one item; remaining unread attention still holds amber mood.
+        vm.markEventRead(vm.unreadAlertEvents[0])
+        XCTAssertEqual(vm.unreadAlertEvents.map(\.eventId), ["attn-older"])
+        XCTAssertEqual(vm.robotPresentation.mood, .attention)
+
+        // Mark-all-read clears remaining attention and restores blue-violet heavyWorkload mood.
+        vm.markAllRead()
+        XCTAssertTrue(vm.unreadAlertEvents.isEmpty)
+        XCTAssertEqual(vm.robotPresentation.mood, .heavyWorkload)
+        XCTAssertEqual(vm.robotPresentation.mood.accentRGB, 0xA5B4FC)
+
+        // When a scheduled task enters running, the capsule now transitions to sky-blue running mood.
+        vm.tasks = [MonitoredTask(
+            taskKey: "antigravity:evening", source: .antigravity, nativeId: "evening",
+            displayName: "Evening", lastRunStatus: .running
+        )]
+        vm.recomputeRobot()
+        XCTAssertEqual(vm.robotPresentation.mood, .running)
+        XCTAssertEqual(vm.robotPresentation.mood.accentRGB, 0x38BDF8)
+    }
+
+    @MainActor
     private func viewModel(secrets: SecretStoreProtocol = RefusingSecretStore()) throws -> AppViewModel {
         let store = try SQLiteStore(path: ":memory:")
         let vault = try temporaryVault()

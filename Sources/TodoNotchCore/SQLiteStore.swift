@@ -513,6 +513,21 @@ public final class SQLiteStore: @unchecked Sendable {
         }
     }
 
+    public func listUnreadAlertEvents() -> [RunEvent] {
+        queue.sync {
+            let sql = """
+            SELECT \(Self.eventColumns)
+            FROM run_events
+            WHERE is_read = 0 AND status IN ('error', 'missed', 'attention')
+            ORDER BY CASE status WHEN 'missed' THEN 0 WHEN 'error' THEN 1 ELSE 2 END, occurred_at DESC;
+            """
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return [] }
+            defer { sqlite3_finalize(stmt) }
+            return readEventRows(stmt)
+        }
+    }
+
     public func listEvents(limit: Int = 60) -> [RunEvent] {
         queue.sync {
             let sql = """

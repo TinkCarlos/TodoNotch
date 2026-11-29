@@ -108,7 +108,10 @@ final class AppViewModel: ObservableObject {
     private var openTodoCount: Int {
         todos.lazy.filter { !$0.done && ($0.section == "personal" || $0.section == "project") }.count
     }
-    var unreadAlertEvents: [RunEvent] { events.filter { !$0.isRead && ($0.status == .error || $0.status == .missed) } }
+    @Published private(set) var unreadAlertEvents: [RunEvent] = []
+    var hasUnreadSevereAlerts: Bool {
+        unreadAlertEvents.contains { $0.status == .error || $0.status == .missed }
+    }
     var totalBadgeCount: Int {
         unreadAlertEvents.count + personalTodosOpen.count + projectTodosOpen.count
     }
@@ -1523,14 +1526,28 @@ final class AppViewModel: ObservableObject {
     }
 
     func recomputeRobot() {
-        let unread = store.unreadCounts()
+        let unreadAlerts = store.listUnreadAlertEvents()
+        if unreadAlertEvents != unreadAlerts {
+            unreadAlertEvents = unreadAlerts
+        }
+        var unreadErrors = 0
+        var unreadMissed = 0
+        var unreadAttention = 0
+        for ev in unreadAlerts {
+            switch ev.status {
+            case .error: unreadErrors += 1
+            case .missed: unreadMissed += 1
+            case .attention: unreadAttention += 1
+            default: break
+            }
+        }
         let running = tasks.filter { $0.lastRunStatus == .running }.count
             + dispatchesByKey.values.filter { $0.executionStarted && ($0.status == .running || $0.status == .stopping) }.count
         let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         let state = RobotStateMachine.compute(
-            unreadErrors: unread[.error] ?? 0,
-            unreadMissed: unread[.missed] ?? 0,
-            unreadAttention: unread[.attention] ?? 0,
+            unreadErrors: unreadErrors,
+            unreadMissed: unreadMissed,
+            unreadAttention: unreadAttention,
             openTodos: openTodoCount,
             runningTasks: running,
             recentSuccessUntil: recentSuccessUntil,

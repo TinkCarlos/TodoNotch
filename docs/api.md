@@ -19,6 +19,7 @@
 | `20261127-recovery` | 2026-11-27 18:43 +08:00 | 推送统一读取已提交设置，当前属主的同轮运行回执解除待确认 | API-PUSH-02、API-LOCAL-DISPATCH | TodoNotch-UI-Impl R9/R10 | 本地 macOS arm64 | 隔离子进程中断、桥接心跳恢复和三种推送入口通过 |
 | 20261129-todo-cross-session | 2026-11-29 16:18 +08:00 | 盘中采证、核验 JSON 和受锁提交入口 | F-BASE-01 / F-BASE-02 | 用户确认三项 A 规则 | macOS arm64，本地工作区 | 46 项 Swift 和 Python 自测通过，独立复查 PASS，签名安装与启动/手动轮询实测通过 |
 | 20261129-codex-todo-feedback | 2026-11-29 | 新增普通待办的 Codex 原会话入口及状态反馈 | API-LOCAL-DISPATCH | Codex 待办执行状态与锁提示 | macOS 本地 | 参见功能回归记录 |
+| `20261129-unread-attention-clear` | 2026-11-29 17:38 +08:00 | 告警与关注事件已读状态沿用本地存储，外部推送与本地投递契约无变化 | `API-LOCAL-01`（无契约变更） | 修复未读 `attention` 卡死胶囊琥珀色 | macOS arm64，本地 Release | 84/84 测试与实机验收通过 |
 
 ---
 
