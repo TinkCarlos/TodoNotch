@@ -137,6 +137,10 @@ public enum L10n {
     public static func allFilter(_ lang: AppLanguage) -> String { lang == .zhHans ? "全部" : "All" }
     public static func refreshHelp(_ lang: AppLanguage) -> String { lang == .zhHans ? "刷新" : "Refresh" }
     public static func collapseHelp(_ lang: AppLanguage) -> String { lang == .zhHans ? "收起 (Esc)" : "Collapse (Esc)" }
+    public static func quickLanguageHelp(_ lang: AppLanguage) -> String { lang == .zhHans ? "切换为 English" : "Switch to 简体中文" }
+    public static func unreadAlertsCount(_ lang: AppLanguage) -> String { lang == .zhHans ? "未读告警" : "Unread Alerts" }
+    public static func personalTodosCount(_ lang: AppLanguage) -> String { lang == .zhHans ? "个人待办" : "Personal Todos" }
+    public static func projectTodosCount(_ lang: AppLanguage) -> String { lang == .zhHans ? "项目待办" : "Project Todos" }
     public static func noTasksFound(_ lang: AppLanguage) -> String { lang == .zhHans ? "未发现定时任务" : "No scheduled tasks found" }
     public static func noWeekRuns(_ lang: AppLanguage) -> String { lang == .zhHans ? "近 7 天暂无执行记录" : "No runs in the past 7 days" }
     public static func openDesktopTaskHelp(_ lang: AppLanguage) -> String {
@@ -196,7 +200,13 @@ public enum L10n {
     }
     public static func openArtifactHelp(_ lang: AppLanguage) -> String { lang == .zhHans ? "打开产出文件" : "Open artifact" }
     public static func openLogHelp(_ lang: AppLanguage) -> String { lang == .zhHans ? "打开日志" : "Open log" }
-    public static func retryPushHelp(_ lang: AppLanguage) -> String { lang == .zhHans ? "重试外部推送" : "Retry webhook push" }
+    public static func retryPushHelp(_ lang: AppLanguage) -> String { lang == .zhHans ? "重发通知" : "Resend notification" }
+    public static func retryAgain(_ lang: AppLanguage) -> String { lang == .zhHans ? "再次尝试" : "Try again" }
+    public static func retryAttempting(_ lang: AppLanguage) -> String { lang == .zhHans ? "正在尝试…" : "Preparing retry…" }
+    public static func retryConfirmAction(_ lang: AppLanguage) -> String { lang == .zhHans ? "按当前配置执行" : "Run with current config" }
+    public static func retryCancel(_ lang: AppLanguage) -> String { lang == .zhHans ? "取消" : "Cancel" }
+    public static func retryChildMark(_ lang: AppLanguage) -> String { lang == .zhHans ? "再次尝试的执行" : "Retry run" }
+    public static func retryParentMark(_ lang: AppLanguage) -> String { lang == .zhHans ? "原失败记录" : "Original failed run" }
     public static func taskLevelHelp(_ level: NotifyLevel, _ lang: AppLanguage) -> String {
         lang == .zhHans
             ? "通知级别：\(level.label(for: lang))（点击切换）"
@@ -271,9 +281,11 @@ public enum L10n {
         switch (status, lang) {
         case (.running, .zhHans): return "执行中"
         case (.running, .en): return "Running"
+        case (.stopping, .zhHans): return "停止中"
+        case (.stopping, .en): return "Stopping"
         case (.completed, .zhHans): return "已完成"
         case (.completed, .en): return "Done"
-        case (.needsAttention, .zhHans): return "待确认"
+        case (.needsAttention, .zhHans): return "等待用户"
         case (.needsAttention, .en): return "Needs Input"
         case (.failed, .zhHans): return "失败"
         case (.failed, .en): return "Failed"
@@ -299,7 +311,7 @@ public enum L10n {
         lang == .zhHans ? "停止中…" : "Stopping…"
     }
     public static func dispatchHistorySaveFailed(_ lang: AppLanguage) -> String {
-        lang == .zhHans ? "无法保存上一轮待确认的记录，请刷新后重试" : "Could not save the previous run. Refresh and try again"
+        lang == .zhHans ? "无法保存执行记录，请刷新后查看状态" : "Could not save the run. Refresh and check its status"
     }
     public static func stopFailedNotice(_ lang: AppLanguage) -> String {
         lang == .zhHans ? "未能确认停止进程，请检查终端或对应工具" : "Could not confirm process stopped"
@@ -313,8 +325,14 @@ public enum L10n {
     public static func taskAlreadyRunningHelp(_ lang: AppLanguage) -> String {
         lang == .zhHans ? "任务正在后台执行中" : "Task is running in background"
     }
-    public static func rerunAlertHelp(_ lang: AppLanguage) -> String {
-        lang == .zhHans ? "立即重新执行" : "Run task now"
+    public static func retryRunHelp(_ lang: AppLanguage) -> String {
+        lang == .zhHans ? "按当前配置再次尝试" : "Try again with the current configuration"
+    }
+    public static func retryTargetUnavailable(_ lang: AppLanguage) -> String {
+        lang == .zhHans ? "任务已完成、已删除或当前配置不可用。请刷新后检查原任务。" : "The task is closed, deleted, or unavailable. Refresh and check the original task."
+    }
+    public static func pendingRun(_ lang: AppLanguage) -> String {
+        lang == .zhHans ? "待确认" : "Result unconfirmed"
     }
     public static func latestManualRunLabel(_ lang: AppLanguage) -> String {
         lang == .zhHans ? "最近手动执行" : "Latest Manual Run"
@@ -346,20 +364,31 @@ public enum L10n {
     }
 
     public static func lmemorySection(_ lang: AppLanguage) -> String { lang == .zhHans ? "Lmemory 接入" : "Lmemory Integration" }
-    public static func vaultPlaceholder(_ lang: AppLanguage) -> String { lang == .zhHans ? "Vault 路径" : "Vault Path" }
+    public static func vaultPathLabel(_ lang: AppLanguage) -> String { lang == .zhHans ? "Vault 路径" : "Vault Path" }
+    public static func agentConnectionStatus(_ agent: AgentDetection, _ lang: AppLanguage) -> String {
+        if agent.lmemoryConnected { return lang == .zhHans ? "已接入" : "Connected" }
+        return agent.installed
+            ? (lang == .zhHans ? "待部署" : "Awaiting Setup")
+            : (lang == .zhHans ? "未安装" : "Not Installed")
+    }
     public static func deploying(_ lang: AppLanguage) -> String { lang == .zhHans ? "部署中…" : "Deploying…" }
     public static func backupAndDeploy(_ lang: AppLanguage) -> String { lang == .zhHans ? "备份并部署" : "Backup & Deploy" }
     public static func redetectHelp(_ lang: AppLanguage) -> String { lang == .zhHans ? "重新探测本机 Agent" : "Re-detect local Agents" }
+    public static func redetect(_ lang: AppLanguage) -> String { lang == .zhHans ? "重新探测" : "Re-detect" }
 
     public static func dndScreenSection(_ lang: AppLanguage) -> String { lang == .zhHans ? "勿扰与双屏" : "DND & Displays" }
     public static func focusDND(_ lang: AppLanguage) -> String { lang == .zhHans ? "专注勿扰" : "Focus DND" }
     public static func scheduledDND(_ lang: AppLanguage) -> String { lang == .zhHans ? "定时勿扰" : "Scheduled DND" }
+    public static func dndStartLabel(_ lang: AppLanguage) -> String { lang == .zhHans ? "勿扰开始时间" : "DND Start Time" }
+    public static func dndEndLabel(_ lang: AppLanguage) -> String { lang == .zhHans ? "勿扰结束时间" : "DND End Time" }
+    public static func screenModeLabel(_ lang: AppLanguage) -> String { lang == .zhHans ? "显示模式" : "Display Mode" }
     public static func allScreens(_ lang: AppLanguage) -> String { lang == .zhHans ? "双屏常驻" : "All Displays" }
     public static func lockedScreen(_ name: String, _ lang: AppLanguage) -> String {
         lang == .zhHans ? "锁定：\(name)" : "Lock: \(name)"
     }
 
     public static func pushSection(_ lang: AppLanguage) -> String { lang == .zhHans ? "离席推送" : "Away Push" }
+    public static func webhookKindLabel(_ lang: AppLanguage) -> String { lang == .zhHans ? "Webhook 类型" : "Webhook Type" }
     public static func webhookPlaceholder(_ lang: AppLanguage) -> String { "https:// Webhook URL" }
     public static func testPush(_ lang: AppLanguage) -> String { lang == .zhHans ? "测试推送" : "Test Push" }
     public static func saveSettings(_ lang: AppLanguage) -> String { lang == .zhHans ? "保存设置" : "Save Settings" }
@@ -372,8 +401,9 @@ public enum L10n {
         case .missing, .unknown: return lang == .zhHans ? "Lmemory 未配置" : "Lmemory Missing"
         }
     }
+    public static func dailyTodoFileLabel(_ lang: AppLanguage) -> String { lang == .zhHans ? "每日待办.md" : "Daily Todos.md" }
     public static func openTodoMdHelp(_ lang: AppLanguage) -> String {
-        lang == .zhHans ? "打开每日待办.md" : "Open 每日待办.md"
+        lang == .zhHans ? "打开\(dailyTodoFileLabel(lang))" : "Open \(dailyTodoFileLabel(lang))"
     }
 
     // ViewModel Feedback & Messages
@@ -406,6 +436,9 @@ public enum L10n {
     }
     public static func settingsSavedNotice(_ lang: AppLanguage) -> String {
         lang == .zhHans ? "设置已保存（敏感凭据已加密存入 macOS 钥匙串）" : "Settings saved (secrets stored in macOS Keychain)"
+    }
+    public static func settingsSaveFailed(_ lang: AppLanguage) -> String {
+        lang == .zhHans ? "未能保存设置，请重试。" : "Could not save settings. Try again."
     }
     public static func testingWebhookNotice(_ lang: AppLanguage) -> String {
         lang == .zhHans ? "正在发送测试 Webhook…" : "Sending test Webhook…"
@@ -447,6 +480,9 @@ public enum L10n {
     }
     public static func webhookMissingInKeychain(_ lang: AppLanguage) -> String {
         lang == .zhHans ? "未在钥匙串配置 Webhook URL" : "Webhook URL not found in Keychain"
+    }
+    public static func webhookDisabled(_ lang: AppLanguage) -> String {
+        lang == .zhHans ? "Webhook 未启用" : "Webhook is disabled"
     }
     public static func webhookEnterURLFirst(_ lang: AppLanguage) -> String {
         lang == .zhHans ? "请先输入并保存 Webhook URL" : "Please enter and save a Webhook URL first"

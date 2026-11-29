@@ -3,45 +3,79 @@ import SQLite3
 @testable import TodoNotchCore
 
 final class CoreTests: XCTestCase {
-    // AC-02: Robot mood priority & Reduce Motion & DND overlay
+    // AC-02: Real run states outrank ordinary personal and project workload.
     func testRobotStateMachinePriorityAndDND() {
         let now = Date()
-        let errOverSuccess = RobotStateMachine.compute(
-            unreadErrors: 1, unreadMissed: 0, unreadAttention: 2,
-            openPersonalTodos: 3, runningTasks: 1,
-            recentSuccessUntil: now.addingTimeInterval(5),
-            isDND: false, reduceMotion: false, now: now
-        )
-        XCTAssertEqual(errOverSuccess.mood, .error)
-        XCTAssertFalse(errOverSuccess.showMutedBadge)
-        XCTAssertTrue(errOverSuccess.animateIdle)
+        let successWindow = now.addingTimeInterval(5.5)
+        func state(
+            errors: Int = 0, missed: Int = 0, attention: Int = 0, open: Int = 0, running: Int = 0,
+            successUntil: Date? = nil, dnd: Bool = false, reduceMotion: Bool = false
+        ) -> RobotPresentation {
+            RobotStateMachine.compute(unreadErrors: errors, unreadMissed: missed, unreadAttention: attention,
+                                      openTodos: open, runningTasks: running, recentSuccessUntil: successUntil,
+                                      isDND: dnd, reduceMotion: reduceMotion, now: now)
+        }
 
-        // Overdue/missed task beats error & triggers crying mood
-        let overdueCry = RobotStateMachine.compute(
-            unreadErrors: 1, unreadMissed: 0, unreadAttention: 0,
-            openPersonalTodos: 1, overdueTodos: 1, runningTasks: 0,
-            recentSuccessUntil: nil, isDND: false, reduceMotion: false, now: now
-        )
-        XCTAssertEqual(overdueCry.mood, .overdue)
+        let cases: [(RobotPresentation, RobotMood, UInt32, [RobotExpression])] = [
+            (state(errors: 1, missed: 1, attention: 1, open: 13, running: 1, successUntil: successWindow),
+             .missed, 0xFB7185, [.crying, .sweatDrop]),
+            (state(errors: 1, attention: 1, open: 13, running: 1, successUntil: successWindow),
+             .error, 0xFF6668, [.angryError, .dizzy]),
+            (state(attention: 1, open: 13, running: 1, successUntil: successWindow),
+             .attention, 0xFBBF24, [.surprised, .sweatDrop]),
+            (state(open: 13, running: 1, successUntil: successWindow), .running, 0x38BDF8, [.focusScan, .thinking]),
+            (state(open: 13, successUntil: successWindow), .success, 0x4ADE80, [.happySmile]),
+            (state(open: 6, successUntil: now), .heavyWorkload, 0xA5B4FC, [.thinking, .curious, .focusScan]),
+            (state(open: 5), .lightWorkload, 0x93C5FD, [.curious, .wink, .catFace]),
+            (state(open: 0), .idle, 0xC7E6F9, [.happySmile, .catFace, .starry])
+        ]
 
-        // DND keeps error color + shows muted badge + stops animation
-        let dndErr = RobotStateMachine.compute(
-            unreadErrors: 1, unreadMissed: 0, unreadAttention: 0,
-            openPersonalTodos: 0, runningTasks: 0, recentSuccessUntil: nil,
-            isDND: true, reduceMotion: false, now: now
-        )
-        XCTAssertEqual(dndErr.mood, .error)
-        XCTAssertTrue(dndErr.showMutedBadge)
-        XCTAssertFalse(dndErr.animateIdle)
+        for (presentation, mood, color, expressions) in cases {
+            XCTAssertEqual(presentation.mood, mood)
+            XCTAssertEqual(presentation.mood.accentRGB, color)
+            XCTAssertEqual(presentation.mood.expressions, expressions)
+            XCTAssertEqual(presentation.expression, expressions.first)
+        }
+        XCTAssertEqual(state(open: 1).mood, .lightWorkload)
 
-        // Reduce motion stops animation even when idle
-        let idleReduced = RobotStateMachine.compute(
-            unreadErrors: 0, unreadMissed: 0, unreadAttention: 0,
-            openPersonalTodos: 0, runningTasks: 0, recentSuccessUntil: nil,
-            isDND: false, reduceMotion: true, now: now
-        )
-        XCTAssertEqual(idleReduced.mood, .idle)
-        XCTAssertFalse(idleReduced.animateIdle)
+        let dnd = state(errors: 1, dnd: true)
+        XCTAssertEqual(dnd.mood, .error)
+        XCTAssertTrue(dnd.showMutedBadge)
+        XCTAssertFalse(dnd.animateIdle)
+
+        let reduced = state(reduceMotion: true)
+        XCTAssertEqual(reduced.mood, .idle)
+        XCTAssertFalse(reduced.showMutedBadge)
+        XCTAssertFalse(reduced.animateIdle)
+    }
+
+    func testRobotExpressionCycleKeepsSharedPhaseAndFreezes() {
+        var cycle = RobotExpressionCycle()
+        let busy = RobotPresentation(mood: .heavyWorkload, showMutedBadge: false, animateIdle: true)
+        XCTAssertEqual(cycle.update(busy, uptime: 100).nextChangeAt, 112)
+        XCTAssertEqual(cycle.update(busy, uptime: 111.999).presentation.expression, .thinking)
+        XCTAssertEqual(cycle.update(busy, uptime: 112).presentation.expression, .curious)
+        XCTAssertEqual(cycle.update(busy, uptime: 117).nextChangeAt, 124)
+        XCTAssertEqual(cycle.update(busy, uptime: 124).presentation.expression, .focusScan)
+        XCTAssertEqual(cycle.update(busy, uptime: 136).presentation.expression, .thinking)
+
+        let missed = RobotPresentation(mood: .missed, showMutedBadge: false, animateIdle: true)
+        XCTAssertEqual(cycle.update(missed, uptime: 137).presentation.expression, .crying)
+        XCTAssertEqual(cycle.update(missed, uptime: 149).presentation.expression, .sweatDrop)
+
+        for muted in [true, false] {
+            let frozen = RobotPresentation(mood: .missed, showMutedBadge: muted, animateIdle: false)
+            let result = cycle.update(frozen, uptime: 150)
+            XCTAssertEqual(result.presentation.expression, .crying)
+            XCTAssertEqual(result.presentation.showMutedBadge, muted)
+            XCTAssertNil(result.nextChangeAt)
+        }
+        XCTAssertEqual(cycle.update(missed, uptime: 200).presentation.expression, .crying)
+        XCTAssertEqual(cycle.update(missed, uptime: 200).nextChangeAt, 212)
+        XCTAssertEqual(cycle.update(missed, uptime: 212).presentation.expression, .sweatDrop)
+
+        let success = RobotPresentation(mood: .success, showMutedBadge: false, animateIdle: true)
+        XCTAssertNil(cycle.update(success, uptime: 213).nextChangeAt)
     }
 
     // AC-12: Cross-midnight DND
@@ -1460,6 +1494,7 @@ final class CoreTests: XCTestCase {
             elif method == "thread/start":
                 print(json.dumps({"id": mid, "result": {"thread": {"id": "thr-cancel-1", "path": "", "source": "vscode"}}}), flush=True)
             elif method == "thread/name/set":
+                print(json.dumps({"method": "turn/completed", "params": {"threadId": "thr-cancel-1", "turn": {"id": "old-turn", "status": "failed"}}}), flush=True)
                 print(json.dumps({"id": mid, "result": {}}), flush=True)
             elif method == "turn/start":
                 child = subprocess.Popen(["/usr/bin/yes", " "] if \(exitsBeforeTerminalReceipt ? "True" : "False") else ["/bin/sleep", "30"])
@@ -1467,6 +1502,8 @@ final class CoreTests: XCTestCase {
                     pf.write(str(child.pid))
                     pf.flush()
                 time.sleep(0.45)
+                print(json.dumps({"method": "turn/started", "params": {"threadId": "thr-cancel-1", "turn": {"id": "another-turn"}}}), flush=True)
+                print(json.dumps({"method": "turn/completed", "params": {"threadId": "thr-cancel-1", "turn": {"id": "another-turn", "status": "failed"}}}), flush=True)
                 print(json.dumps({"id": mid, "result": {"turn": {"id": "turn-live-1", "status": "inProgress"}}}), flush=True)
                 print(json.dumps({"method": "turn/started", "params": {"threadId": "thr-cancel-1", "turn": {"id": "turn-live-1", "status": "inProgress"}}}), flush=True)
 
@@ -1564,7 +1601,8 @@ final class CoreTests: XCTestCase {
 
         let (launchedPid, finalRec) = box.snapshot()
         XCTAssertGreaterThan(launchedPid, 0)
-        XCTAssertEqual(finalRec?.status, exitsBeforeTerminalReceipt ? .failed : .stopped)
+        XCTAssertEqual(finalRec?.status, exitsBeforeTerminalReceipt ? .needsAttention : .stopped)
+        XCTAssertEqual(finalRec?.failureCode, exitsBeforeTerminalReceipt ? LocalFailureCode.pendingConfirmation.rawValue : "")
         XCTAssertEqual(finalRec?.pid, 0)
         XCTAssertEqual(fm.fileExists(atPath: persisted.path), !exitsBeforeTerminalReceipt)
         XCTAssertEqual(finalRec?.sessionId, "thr-cancel-1")
@@ -1574,6 +1612,7 @@ final class CoreTests: XCTestCase {
         let rpcText = (try? String(contentsOf: rpcLog, encoding: .utf8)) ?? ""
         XCTAssertTrue(rpcText.contains("\"turn/interrupt\""))
         XCTAssertTrue(rpcText.contains("\"turn-live-1\""))
+        XCTAssertFalse(rpcText.contains("\"another-turn\""))
         XCTAssertEqual(rpcText.contains("\"thread/unsubscribe\""), !exitsBeforeTerminalReceipt)
     }
 
@@ -1861,7 +1900,7 @@ final class CoreTests: XCTestCase {
         )
         wait(for: [exp], timeout: 3.0)
         XCTAssertEqual(box.value?.status, .failed)
-        XCTAssertEqual(box.value?.summary, "Unsupported or empty scheduled task config")
+        XCTAssertEqual(box.value?.failureCode, "config_invalid")
     }
 
     func testTodoCompletionEvidenceCollectionAndFingerprintDedup() throws {
@@ -2087,5 +2126,150 @@ final class CoreTests: XCTestCase {
         XCTAssertTrue(applied.updatedMarkdown.contains("- [x] **[Alpha]** 子项1和子项2全部完成"))
         XCTAssertTrue(applied.updatedMarkdown.contains("- [ ] **[Beta]** 运行中的待办"))
         XCTAssertTrue(applied.updatedMarkdown.contains("- [ ] **[Gamma]** 仅完成一半的待办"))
+    }
+
+    func testCodexNoiseFilteringAndAdaptiveTailRead() throws {
+        let tmp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("todonotch-tail-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        let logFile = tmp.appendingPathComponent("rollout-2026-11-27T10-00-00-01a29901-0000-0000-0000-000000000001.jsonl")
+        var lines: [String] = [
+            "{\"type\":\"session_meta\",\"payload\":{\"id\":\"01a29901-0000-0000-0000-000000000001\",\"cwd\":\"/tmp/Demo\",\"originator\":\"Codex Desktop\"}}",
+            "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"请修复接收端兼容问题并上线\"}]}}",
+            "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"已通过生产 Jenkins 发布并完成端到端导出。\"}]}}"
+        ]
+        // Push real turns beyond the 512 KB tail window using tool-call filler
+        let toolFiller = "{\"type\":\"response_item\",\"payload\":{\"type\":\"function_call_output\",\"call_id\":\"c1\",\"output\":\""
+            + String(repeating: "x", count: 8192) + "\"}}"
+        for _ in 0..<80 {
+            lines.append(toolFiller)
+        }
+        lines.append("{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"::browser-complete{title=\\\"已启动末段红绿复验\\\"}\"}]}}")
+        try (lines.joined(separator: "\n") + "\n").write(to: logFile, atomically: true, encoding: .utf8)
+
+        let turns = ConversationTracker.readConversationTurns(
+            agent: "codex",
+            transcriptPath: logFile.path,
+            excerptPath: "",
+            logPath: "",
+            maxTurns: 4
+        )
+        XCTAssertEqual(turns.count, 2)
+        XCTAssertEqual(turns[0].role, "user")
+        XCTAssertTrue(turns[0].text.contains("请修复接收端兼容问题并上线"))
+        XCTAssertEqual(turns[1].role, "assistant")
+        XCTAssertTrue(turns[1].text.contains("已通过生产 Jenkins 发布"))
+        XCTAssertFalse(turns.contains(where: { $0.text.contains("::browser-complete") }))
+    }
+
+    func testTodoCompletionLongSessionMilestonesAndWorktreeCommits() throws {
+        let tmp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("todonotch-wt-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        let repoDir = tmp.appendingPathComponent("projects/WorktreeProj", isDirectory: true)
+        let wtDir = tmp.appendingPathComponent("worktree-release", isDirectory: true)
+        try FileManager.default.createDirectory(at: repoDir, withIntermediateDirectories: true)
+
+        @discardableResult
+        func runGit(_ args: [String], env: [String: String] = [:]) throws -> String {
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: "/usr/bin/git")
+            proc.arguments = args
+            var mergedEnv = ProcessInfo.processInfo.environment
+            for (k, v) in env { mergedEnv[k] = v }
+            proc.environment = mergedEnv
+            let pipe = Pipe()
+            proc.standardOutput = pipe
+            proc.standardError = pipe
+            try proc.run()
+            proc.waitUntilExit()
+            let out = String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+            if proc.terminationStatus != 0 {
+                throw NSError(domain: "GitTest", code: Int(proc.terminationStatus), userInfo: [NSLocalizedDescriptionKey: out])
+            }
+            return out
+        }
+
+        let now = Int64(Date().timeIntervalSince1970)
+        let baselineTs = now - 600
+        let oldDate = ISO8601DateFormatter().string(from: Date(timeIntervalSince1970: TimeInterval(baselineTs - 7200)))
+        let newDate = ISO8601DateFormatter().string(from: Date(timeIntervalSince1970: TimeInterval(baselineTs + 120)))
+
+        try runGit(["-C", repoDir.path, "init"])
+        try runGit(["-C", repoDir.path, "config", "user.name", "Tester"])
+        try runGit(["-C", repoDir.path, "config", "user.email", "tester@example.com"])
+        try "v1\n".write(to: repoDir.appendingPathComponent("app.txt"), atomically: true, encoding: .utf8)
+        try runGit(["-C", repoDir.path, "add", "."])
+        try runGit(["-C", repoDir.path, "commit", "-m", "Old base commit"], env: [
+            "GIT_AUTHOR_DATE": oldDate,
+            "GIT_COMMITTER_DATE": oldDate
+        ])
+
+        try runGit(["-C", repoDir.path, "worktree", "add", "--detach", wtDir.path])
+        try "v2\n".write(to: wtDir.appendingPathComponent("app.txt"), atomically: true, encoding: .utf8)
+        try runGit(["-C", wtDir.path, "add", "."])
+        try runGit(["-C", wtDir.path, "commit", "-m", "Worktree receiver fix deployed"], env: [
+            "GIT_AUTHOR_DATE": newDate,
+            "GIT_COMMITTER_DATE": newDate
+        ])
+
+        let cal = Calendar.current
+        let comps = cal.dateComponents([.year, .month, .day], from: Date())
+        let codexDayDir = tmp.appendingPathComponent(
+            String(format: ".codex/sessions/%04d/%02d/%02d", comps.year!, comps.month!, comps.day!),
+            isDirectory: true
+        )
+        try FileManager.default.createDirectory(at: codexDayDir, withIntermediateDirectories: true)
+        let sid = "01a29902-1111-2222-3333-444455556666"
+        let codexFile = codexDayDir.appendingPathComponent("rollout-2026-11-27T09-00-00-\(sid).jsonl")
+
+        var logLines: [String] = [
+            "{\"type\":\"session_meta\",\"payload\":{\"id\":\"\(sid)\",\"cwd\":\"\(repoDir.path)\",\"originator\":\"Codex Desktop\"}}",
+            "{\"timestamp\":\"\(oldDate)\",\"type\":\"event_msg\",\"payload\":{\"type\":\"task_complete\",\"last_agent_message\":\"基线前的旧阶段进度，尚未发布\"}}",
+            "{\"timestamp\":\"\(newDate)\",\"type\":\"event_msg\",\"payload\":{\"type\":\"task_complete\",\"last_agent_message\":\"生产 Jenkins #174 已发布接收端修复并完成广州本固端到端导出验收。\"}}"
+        ]
+        let filler = "{\"type\":\"response_item\",\"payload\":{\"type\":\"function_call_output\",\"call_id\":\"c2\",\"output\":\""
+            + String(repeating: "y", count: 8192) + "\"}}"
+        for _ in 0..<80 {
+            logLines.append(filler)
+        }
+        logLines.append("{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"继续排查另外一个无关截图问题，先不发布\"}]}}")
+        logLines.append("{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"隔离环境排查中，暂未发布。\"}]}}")
+        logLines.append("{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"::browser-complete{title=\\\"已启动复验\\\"}\"}]}}")
+        try (logLines.joined(separator: "\n") + "\n").write(to: codexFile, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes(
+            [.modificationDate: Date(timeIntervalSince1970: TimeInterval(baselineTs + 180))],
+            ofItemAtPath: codexFile.path
+        )
+
+        let md = "- [ ] **[WorktreeProj]** 确认走生产 Jenkins 发布接收端修复并跑完端到端导出 — 来源：2026-11-27 codex (01a29902)\n"
+        let openItems = TodoMarkdownParser.parse(md).items
+        let packets = TodoCompletionPoller.collectChangedCandidates(
+            openTodos: openItems,
+            runningTodoKeys: [],
+            baselineTs: baselineTs,
+            previousFingerprints: [:],
+            vaultPath: "",
+            homeDir: tmp,
+            includeGitCommits: true
+        )
+
+        XCTAssertEqual(packets.count, 1)
+        let packet = try XCTUnwrap(packets.first)
+        XCTAssertTrue(packet.recentGitCommits.contains(where: { $0.contains("Worktree receiver fix deployed") }))
+        XCTAssertFalse(packet.recentGitCommits.contains(where: { $0.contains("Old base commit") }))
+
+        let session = try XCTUnwrap(packet.sessions.first)
+        XCTAssertTrue(session.milestones.contains(where: { $0.contains("生产 Jenkins #174 已发布接收端修复") }))
+        XCTAssertFalse(session.milestones.contains(where: { $0.contains("基线前的旧阶段进度") }))
+        XCTAssertFalse(session.turns.contains(where: { $0.text.contains("::browser-complete") }))
+
+        let prompt = TodoCompletionPoller.buildVerificationPrompt(candidates: packets)
+        XCTAssertTrue(prompt.contains("基线后阶段完成记录:"))
+        XCTAssertTrue(prompt.contains("不得因后续无关任务的未闭环信号而否定本条待办已完成"))
     }
 }

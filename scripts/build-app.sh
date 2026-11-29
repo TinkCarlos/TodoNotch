@@ -38,6 +38,15 @@ fi
 
 cp "$ROOT/scripts/agy_bridge_sidecar.mjs" "$APP_OUT/Contents/Resources/agy_bridge_sidecar.mjs"
 
+if [ -d "$ROOT/Sources/TodoNotch/Resources/RobotGIFs" ]; then
+  rm -rf "$APP_OUT/Contents/Resources/RobotGIFs"
+  cp -R "$ROOT/Sources/TodoNotch/Resources/RobotGIFs" "$APP_OUT/Contents/Resources/RobotGIFs"
+fi
+if [ -d "$BIN_DIR/TodoNotch_TodoNotch.bundle" ]; then
+  rm -rf "$APP_OUT/Contents/Resources/TodoNotch_TodoNotch.bundle"
+  cp -R "$BIN_DIR/TodoNotch_TodoNotch.bundle" "$APP_OUT/Contents/Resources/TodoNotch_TodoNotch.bundle"
+fi
+
 ICON_PLIST=""
 if [ -f "$ROOT/Assets/AppIcon.icns" ]; then
   cp "$ROOT/Assets/AppIcon.icns" "$APP_OUT/Contents/Resources/AppIcon.icns"

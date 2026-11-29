@@ -19,6 +19,11 @@
 | `20261127-codex-scheduled-tasks` | 2026-11-27 11:12 +08:00 | 补全 Codex 近 7 天多条运行历史、`in_progress`/`cancelled` 状态映射、`NULLIF` 空摘要回退与 TOML 单引号/行尾注释解析，新增 `testCodexScheduledTaskDiscoveryAndDBRuns`、`testCodexScheduledTaskSpecExtractionAndFallbacks` | `AC-06`, `AC-07`, `AC-DESKTOP-01`, `AC-DESKTOP-02` | 完善 Codex 定时任务功能与测试，并完成真机全链路验收 | macOS arm64，`/Applications/TodoNotch.app`（`PID 34669`） | 15/15 定向单测与 Release 打包签名通过；实机自动发现 `codex:automation`、空态及历史桌面深链均 `accepted` 唤起 `com.openai.codex`，运行中停止干净落为 `stopped` 并保留会话 `01a21afc-16ba-77f1-be2a-fe2d9ef92e4d`（原线程忙时自动 fork），`automation.toml` 零修改 |
 | `20261127-todo-completion-polling` | 2026-11-27 12:00 +08:00 | 新增每 5 分钟后台轮询与多 CLI 回退链（`codex → claude → pi → opencode → cursor → grok → qoder → antigravity`）只读核验未完成待办，基于证据指纹去重并仅在高置信整条闭环时安全写回 `每日待办.md` | `F-BASE-02`, `AC-09` | 用户要求每 5 分钟轮询检查「未完成」列表中是否已有实际完成的条目并更新状态 | macOS arm64，`/Applications/TodoNotch.app`（`PID 55420`） | 5/5 定向单测（`testTodoCompletion*` 等）与 `scan_todos.py --self-test` 通过；实机 `/Applications/TodoNotch.app` 触发 `codex exec --ephemeral -s read-only` 核验 16 条有更新的待办并持久化指纹，无变更零调用，未误标复合待办 |
 | `20261127-scan-codex-commentary` | 2026-11-27 13:47 +08:00 | 修复 Codex 原始会话补读把进度消息写成答复 | `F-BASE-01` | 本地真实入口故障复查 | `59546bc` 加本地修复，macOS arm64 / Python 3.12.13 | 改前仅有进度的真实会话答复 106 字符，改后为空；已完成会话的答复哈希一致 |
+| `20261127-failure-retry` | 2026-11-27 16:46 +08:00 | 增加失败原因、事件重试及隔离回归 | AC-RETRY-01 至 04 | TASK-TODONOTCH-RETRY-DEV | `cf39e17` 加本轮本地差异，macOS arm64 | 隔离构建与 41 项定向测试通过，桌面与真实送达待验 |
+| `20261127-blue-violet-ui` | 2026-11-27 18:08 +08:00 | 记录蓝紫状态机、机器人绘制、设置交互及 Webhook 保存校验 | AC-01、AC-02、AC-03、AC-12、AC-UI-20261127 | TodoNotch-UI-Impl · 蓝紫方案 | 本地 Release，macOS arm64 | 定向测试 20 项通过，桌面待验 |
+| `20261127-recovery` | 2026-11-27 18:48 +08:00 | 关闭桥接恢复及未提交推送设置缺口，增加本机隔离验收入口 | AC-UI-20261127、AC-RETRY-04、API-PUSH-02 | TodoNotch-UI-Impl R9–R11 | 本地 macOS arm64 | 27 项定向测试通过；签名、实机验收状态见本轮交接 |
+| `20261129-agy-running-log` | 2026-11-29 17:11 +08:00 | Antigravity 定时任务兼顾 `Triggering command` 与异步 `agentapi new-conversation` 启动后的 `brain/<conversationId>/.../transcript.jsonl` 实时在途判定（在途期间暂缓产出完成事件，`Shutting down`/`Scheduler started` 或超过 10 分钟静默自动解除）；修复定时任务列表行被已被新定时运行超越的旧 `todo_dispatches` 徽标覆盖及外部运行中不显示 `运行中` 徽标的问题；空配置用例改查 `failureCode` | AC-RETRY-04、AC-08、AC-09 | 2026-11-29 审查修复与 17:00 晚班实机验收 | 本地 Release `/Applications/TodoNotch.app`（`PID 38387`），macOS arm64 | 4 组测试 83/83 通过；17:00:09 晚班会话 bd7f72a7 触发后 17:00:26–17:08:14 全程准确保持 running 且零提前误报，17:08:26 收尾后自动恢复 success 并写入完成事件。`x-ai-vertical-daily-evening` 左侧竖条变天蓝，点击播放提示「任务正在执行」且零新增派发，完成事件为 `11-29 17:00 执行完成`（顶部胶囊因库内 8 条未读 `attention` 按 `AC-02` 优先级保持琥珀色） |
+| 20261129-todo-cross-session | 2026-11-29 16:18 +08:00 | 同轮进行消项、进行中注记和新项目发现 | F-BASE-01 / F-BASE-02 | 用户确认三项 A 规则 | macOS arm64，本地工作区 | 46 项 Swift 和 Python 自测通过，独立复查 PASS，签名安装与启动/手动轮询实测通过 |
 
 ---
 
@@ -27,18 +32,26 @@
 | 功能 ID | 模块与入口 | 当前行为与边界 | 历史缺陷与防回归要点 | 回归命令与最近验证 |
 |---|---|---|---|---|
 | `F-BASE-01` | [scan_todos.py](../scan_todos.py) | 优先读 Lmemory 会话摘录 + 截断/未同步会话原始日志末段补读（`ASK_CLIP=2000`, `ANSWER_CLIP=2500`）；首次 7 天建池、此后按 `state.json` 增量扫描；支持 `--sync-lmemory`、`--out`、`--commit`、`--notify` | ① 曾因 `ASK_CLIP=400` 与只看末轮空回复漏掉 GEO 报告挂起待办（`82252200`）；② 曾因 `TAIL_BYTES=320KB` 漏抓长工具链会话；③ 曾因 `glob` 顺序覆盖跨天摘录 | `python3 scan_todos.py --self-test`（2026-11-24 `SELF_TEST_OK`） |
-| `F-BASE-02` | `TodoNotch.app`（[Sources/TodoNotch/main.swift](../Sources/TodoNotch/main.swift)） | 原生 Swift 应用，监听 `每日待办.md` 与 `.trigger`，勾选复选框直接写回原文件；开机自启 `local.libo.todo-notch.plist` | ① 曾因 `y` 偏移下探遮挡应用标题栏；② 曾因 `earWidth=96` 遮挡右侧菜单栏图标；现已修正为 `y=frame.maxY-notchHeight`、`earWidth=28` | `swiftc -O ...` 编译通过 + `launchctl` 加载运行（2026-11-24） |
+| `F-BASE-02` | `TodoNotch.app`（[Sources/TodoNotch/main.swift](../Sources/TodoNotch/main.swift)） | 原生 Swift 应用，监听 `每日待办.md` 与 `.trigger`，勾选复选框直接写回原文件；开机自启 `local.libo.todo-notch.plist` | ① 曾因 `y` 偏移下探遮挡应用标题栏；② 曾因 `earWidth=96` 遮挡右侧菜单栏图标；现已修正为 `y=frame.maxY-notchHeight`、`earWidth=30`（当前） | `swiftc -O ...` 编译通过 + `launchctl` 加载运行（2026-11-24） |
 
 `F-BASE-01` Codex 补读回归：用日常扫描命令 `python3 scan_todos.py --out <临时目录>/scan.json`。在 `source: raw-tail` 的会话里，只含 `commentary` 的最后一轮应保留问题且答复为空。有 `final_answer` 的对照会话应保留最终答复。旧式 `event_msg.agent_message` 中显式标记的 `commentary` 同样排除。
 
 ---
+
+### 五分钟跨对话轮询
+
+- 启动第 15 秒、其后按 100 个 3 秒计时周期和手动刷新触发。两栏都可自动勾选整条高置信完成项。进行中部分完成只更新原句后的 `〔进展：…〕`，已验证的新会话来源放在最后供 ▶ 续跑。
+- 新开启且明确有后续的项目只写入「进行中 / 未收尾项目任务」。与当前、已勾选及近期消项去重。空清单可发现，缺文件时跳过。没有有效新证据且没有重试时不调用模型。
+- 定向命令为 `python3 scan_todos.py --self-test` 与 `swift test --filter 'TodoCrossSessionPollTests|TodoCompletion|RetryExecutionTests'`。覆盖跨日期归属、最新来源、第二轮零调用、旧响应和人工/执行中保护。Swift 与 Python 争抢同一文件锁的验证在临时文件进行。
+
+本机安装验收（2026-11-29）：启动轮询核验 7 条，为其中 3 条更新进展注记。手动刷新核验 3 条，清单没有额外变更。约五分钟后的周期轮询核验 3 条并再次更新其中 1 条已有注记，三轮 SQLite 审计状态均为 OK。验收对应 SQLite 审计记录 36、37、38。
 
 ## 2. v1 待实施回归与验收清单（均标待执行）
 
 | AC ID | 对应 REQ | 验证方式 | 核心断言与禁止副作用 | 当前状态 |
 |---|---|---|---|---|
 | `AC-01` | REQ-001 | LIVE-PATH（内建刘海屏） | 胶囊底边与 `32pt` 菜单栏齐平（0px 下探），单侧耳翼 `<= 32pt`，不覆盖右侧图标 | 待实施 |
-| `AC-02` | REQ-001 | UNIT + LIVE-PATH | `Error` 优先级高于 `Success`；开启 `Reduce Motion` 后停止自主位移动画 | 待实施 |
+| `AC-02` | REQ-001 | UNIT + LIVE-PATH | 漏跑 > 报错 > 关注 > 运行 > 成功 > 普通待办分档。勿扰和减少动态效果冻结轮换 | 定向单测通过，真机待验 |
 | `AC-03` | REQ-001 | LIVE-PATH（双屏） | 两屏常驻胶囊零跳屏；焦点在外接 2K 屏时弹窗仅落外接屏；合盖切换无崩溃 | 待实施 |
 | `AC-04` | REQ-002 | REAL-DATA-DRY-RUN / 隔离目录 | 已有 Vault 幂等复用不被覆盖，改前生成备份文件 | 待实施 |
 | `AC-05` | REQ-002 | SYNTHETIC（只读文件） | 单 Agent 受限/含注释不阻断其余 Agent，原文件无损且界面给修复指引 | 待实施 |
@@ -87,3 +100,27 @@
 - 从已有定时任务的执行记录点击桌面跳转。核对 Antigravity 详情 ID、改名后的同 ID 定位，以及同名多候选时保留精确筛选和前台轻提示。用英文、中文界面各核对空结果。
 - 核对自动失活后定位继续，成功或失败后的胶囊首次点击展开主浮窗，Esc、收起、胶囊关闭或改点另一个任务可停止旧导航。权限提示可关闭并直达辅助功能设置。后续正常执行轻提示能显示。
 - `swift build` 与 `swift test --filter DesktopNavigationTests` 已通过。浮窗焦点、真实 AX 树、Codex 详情及审计读回待桌面验收。
+
+## 失败原因与再次尝试
+
+| 验收 | 操作与通过条件 |
+|---|---|
+| `AC-RETRY-01` | 四处使用同一失败事件展示原因和指引，保留日志和桌面入口。在未启动的本机失败上使用「再次尝试」。从近期历史和告警同时操作，只产生一条子轮。 |
+| `AC-RETRY-02` | 对已开始的失败和启用独立调度的失败检查确认文案。取消零派发。已运行、排队、停止、漏跑、等待用户、待确认、删除、完成以及外部原生失败均不能从该事件重试。 |
+| `AC-RETRY-03` | 成功或失败后刷新和重启，原事件与新事件可区分。原事件状态、时间、原因保持，失败子轮可以继续尝试。丢回执保持待确认且不自动重发。 |
+| `AC-RETRY-04` | v2 临时库升级至 v3，旧行新增列为空。锁繁忙、写库失败、已有新轮、目标失效和外部排队时零派发。已读、7 天查询、停止和重发通知保留原用途。 |
+
+隔离验证使用 `swift test --filter 'RetryExecutionTests|CoreTests/(testSQLiteIdempotencyAndValidation|testTodoDispatchSQLitePersistence|testRecoveredAntigravityDispatchHistory|testLateAntigravityHistorySurvivesRetryingSameTask|testAntigravityBridgeHealthAndResultParsing|testAntigravityBridgeRoutingAndFallbackProcessTreeKill|testCodexAppServerCancelSendsInterruptAndKillsTree|testCodexAppServerStopAfterParentExitWithWritingChild|testPendingInboxDeletesOnlyAfterSQLitePersistence|testCodexScheduledTaskDiscoveryAndDBRuns|testClaudeWorkBuddyAndZCodeDiscovery|testMissedRunCalculatorSleepAndRunningProtection|testTaskDiscoveryInboxAndLmemoryHealth|testScheduledTaskSpecExtractionAndAntigravityLogUTF8Tail)'`。四处实机交互、当前安装版升级、原生 Agent 与真实 Webhook 仍待单独验收。
+
+本轮在临时 SQLite 和替身进程上通过 41 项定向测试。另通过 `swift build`、`node --check scripts/agy_bridge_sidecar.mjs` 和 `git diff --check`。
+
+## 蓝紫浮窗与机器人（AC-UI-20261127）
+
+- 机器人取个人和项目未完成合计，按 0、1–5、6 条及以上分档。普通待办正文日期不触发告警。实际执行异常和关注状态优先。三处位置使用共享相位，每 12 秒顺序切换。勿扰叠月亮。系统减少动态效果和勿扰均固定主脸。
+- 打开主浮窗后用三个胶囊核对跳转，以中英文切换确认名称。往返设置页核对首组可见、正文独立滚动、保存条与底栏固定，检查下拉当前项、键盘焦点及 Esc 逐层处理。保存后重开核对持久化值。
+- 设置「测试推送」入口在勿扰时间、URL、Keychain 保存或 SQLite 写入错误时停止发送。可编辑的校验错误会定位到相应字段。在隔离数据和替身上核对，真实外推需另行授权。
+- SQLite 中间配置字段失败时，旧配置和旧地址保留，发送替身调用为零。重开后有效桥接 `starting` 保持原脸，`running` 回执按当前派发写回后显示天蓝扫描。均已在隔离条件下验证。
+- 恢复轮实测两项历史缺口。桥接心跳先过期再恢复，当前属主的同轮 `running` 回执恢复运行表情，异属主、旧派发和终态受到保护，停止令牌仍按原轮处理。凭据写入后、SQLite 提交前强制终止子进程，重开后三种推送入口均使用旧已提交地址。发送由替身捕获。
+- 保存为关闭时，未保存和保存失败的开启草稿均为零推送。隔离启动下，用第二个临时 Vault 验证路径草稿修改后，语言切换及勾选仍作用于原隔离样本。
+- 一键部署只在启动时保存选中的 Vault。部署期间另存的路径在部署完成及重新打开时仍可读回。定向用例使用两个临时 Vault 与部署替身。
+- 离屏渲染已核对外接胶囊 86 pt 下 0 的绿色对勾、99、100 与四位数。刘海和外接的实际 0 px 下探、裁切、两屏切换和 VoiceOver 待真机验收。

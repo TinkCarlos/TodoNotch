@@ -13,6 +13,10 @@
 | `20261126-completion-toast` | 2026-11-26 13:24 +08:00 | 核对成功横幅使用现有运行结果 | run_events | 用户要求完成时去掉截图中的机器人表情 | macOS arm64 本地开发版 | 已核对事件读写路径，无迁移 |
 | `20261126-desktop-navigation-feedback` | 2026-11-26 21:35 +08:00 | 桌面导航沿用审计表记录脱敏终态 | audit_logs | AC-DESKTOP-02 回归整改 | macOS arm64 本地源码 | 编译通过，真实导航审计待验 |
 | `20261127-scan-codex-commentary` | 2026-11-27 13:47 +08:00 | 核对扫描导出、增量水位和待办数据边界，存储契约无变化 | F-BASE-01；无表、字段或迁移变更 | 本地真实入口故障复查 | `59546bc` 加本地修复，macOS arm64 | 通过 `--out` 写临时输出，既有待办及增量水位经过校验 |
+| `20261127-failure-retry` | 2026-11-27 16:46 +08:00 | v3 事务迁移和派发认领、回执、历史保护 | `run_events`、`todo_dispatches` | TASK-TODONOTCH-RETRY-DEV | `cf39e17` 加本轮本地差异，macOS arm64 | 隔离构建与 41 项定向测试通过，桌面与真实送达待验 |
+| `20261127-blue-violet-ui` | 2026-11-27 18:08 +08:00 | 核对机器人沿用现有运行证据，整组配置在一笔 SQLite 事务内保存 | `run_events`、`todo_dispatches`、`app_settings`；无新增字段或迁移 | TodoNotch-UI-Impl · 蓝紫方案 | 本地源码，macOS arm64 | 临时 SQLite 中间字段失败整组回滚且旧地址保留，已确认开始的桥接回执能够恢复 |
+| `20261127-recovery` | 2026-11-27 18:35 +08:00 | 凭据引用随配置提交，运行恢复同事务更新派发和历史 | `app_settings`、`todo_dispatches`、`run_events` | TodoNotch-UI-Impl R9/R10 | 现有 SQLite v3，macOS arm64 | 子进程强制终止、旧与新凭据读回、同派发及停止令牌定向通过 |
+| 20261129-todo-cross-session | 2026-11-29 16:18 +08:00 | 轮询与发现指纹沿用 app_settings，无 Schema 迁移 | app_settings、audit_logs、每日待办.md | 用户确认三项 A 规则 | macOS arm64，本地工作区 | 46 项 Swift 和 Python 自测通过，独立复查 PASS，签名安装与启动/手动轮询实测通过 |
 
 ---
 
@@ -20,7 +24,7 @@
 
 1. `<repo-root>/state.json`：仅记录 `scan_todos.py` 增量扫描水位线（`initialized`, `last_scan_ts`, `last_scan_iso`）。
 2. `<repo-root>/.trigger`：单行时间戳文件，用于唤醒现行原型弹窗。
-3. `<Vault>/05 时间日志/每日待办.md`：Markdown 清单，现行原型按行号解析与切换 `- [ ]` / `- [x]`。
+3. `<Vault>/05 时间日志/每日待办.md`：Markdown 清单。手动勾选和轮询写回在同一 `<文件>.lock` 内重读、逐行合并并核对读回。
 
 ---
 
@@ -59,7 +63,7 @@ CREATE INDEX IF NOT EXISTS idx_tasks_due ON monitored_tasks (source_status, next
 ```
 
 ### 3.2 `run_events`（任务运行事件与通知历史表）
-业务含义：记录每次定时任务完成、报错、漏跑或疑似待人工介入的事件，驱动刘海未读数、通知流展示及离席推送状态。保留策略：写入时自动滚动清理超过 30 天或超过 500 条的普通历史（`F-05`）。Antigravity 待确认派发历史保留到收到终态回执，不占普通历史的 500 条额度。
+业务含义：记录每次定时任务完成、报错、漏跑或疑似待人工介入的事件，驱动刘海未读数、通知流展示及离席推送状态。保留策略：写入时自动滚动清理超过 30 天或超过 500 条的普通历史（`F-05`）。待确认记录，以及关联到执行中、停止中或待确认子轮的父记录，保留到相应子轮终结。这些记录不占普通历史的 500 条额度。
 
 ```sql
 CREATE TABLE IF NOT EXISTS run_events (
@@ -85,6 +89,10 @@ CREATE INDEX IF NOT EXISTS idx_events_task ON run_events (task_key, occurred_at 
 ### 3.3 `app_settings`（应用非敏感配置键值表）
 业务含义：存储 Vault 路径、勿扰起止时间、专注开关、多屏锁定模式、SMTP 非敏感参数（Host/Port/From/To）、Webhook 类型与启用开关。
 
+整组 `AppConfig` 经 `BEGIN IMMEDIATE` 保存。任一字段写入错误时 SQLite 整组回滚，并向设置页返回失败。完整 URL 仍通过 Keychain 管理。
+
+`webhook_credential_id` 是可选的非敏感 UUID 键值，沿用现有 `app_settings`，无需变更 Schema。地址只写入 Keychain 的 `webhook_url.<uuid>`。配置与标识一并提交，重开按已提交标识读回。缺少标识的旧配置继续用原账号。成功保存会清理被替换的版本项并保留原账号。强制退出可能留下未被引用的暂存项。
+
 ```sql
 CREATE TABLE IF NOT EXISTS app_settings (
   key        TEXT PRIMARY KEY, -- 如 vault_path / dnd_enabled / dnd_start / dnd_end / screen_mode / smtp_host / smtp_port / smtp_to / webhook_kind
@@ -92,6 +100,8 @@ CREATE TABLE IF NOT EXISTS app_settings (
   updated_at INTEGER NOT NULL
 );
 ```
+
+`todo_poll_fingerprints` 保存已核验的证据摘要。既有条目以剥离来源和受管进展注记后的稳定待办键索引，新发现以项目及会话索引。仅有有效的保留结论或成功读回的修改才保存摘要。漏回、冲突、执行中及写入失败保留重试机会。历史执行重试仍按完整原文和来源校验身份。`todo_poll_check` 审计仅记录触发入口、候选及应用数量和终态。
 
 ### 3.4 `audit_logs`（本地操作审计表）
 业务含义：记录 Lmemory 部署/备份、任务级别变更、测试推送与推送失败等关键操作，便于故障定位，保留最近 30 天。
@@ -119,10 +129,23 @@ CREATE INDEX IF NOT EXISTS idx_audit_created ON audit_logs (created_at DESC);
   - 通知历史列表：`SELECT * FROM run_events ORDER BY occurred_at DESC LIMIT 50` → 命中 `idx_events_occurred`，无无界全扫、无深分页。
   - 漏跑检查：`SELECT * FROM monitored_tasks WHERE source_status = 'active' AND next_due_at <= ?` → 命中 `idx_tasks_due`。
 - **幂等防重**：`run_events` 使用 `INSERT OR IGNORE INTO run_events (event_id, ...)`，`event_id` 由 `<task_key>:<conversationId 或 run_ts>` 确定性生成，保证重复轮询或重启绝不重复弹大窗、不重复发邮件/Webhook。
-- **迁移与恢复**：使用 `PRAGMA user_version` 管理顺序轻量迁移（`v0 → v1`）；如遇损坏，备份原库后重建，不影响外部 Agent 与 Vault 数据。
+- **迁移与恢复**：使用 `PRAGMA user_version` 管理顺序轻量迁移（当前 `user_version=3`）；如确认损坏，备份原库后重建，不影响外部 Agent 与 Vault 数据。
 
 ## 手动执行状态
 
-`todo_dispatches` 仍按待办或定时任务键保存最新一轮执行。写入开始、运行和结束状态时沿用同一 `dispatch_id`，回调只更新匹配的当前执行，重启读回可使用保存的 Agent、原生会话 ID 和记录路径。桥接停止协议的回执归本地桥接目录管理，本次无需 SQLite 迁移。
+`todo_dispatches` 以待办或定时任务键保存最新一轮。每轮的开始、停止和回执沿用同一 `dispatch_id`。SQLite v2 升至 v3 在一个事务内完成，旧行新增字段为空。
 
-- 本机恢复 Antigravity 终态时，在一个 SQLite 事务中核对当前 `dispatch_id` 并回写 `todo_dispatches` 和 `run_events`。同 ID 的旧待确认事件更新结果并保留已读和推送记录。没有历史行时补写。待确认先持久化为已读历史，不触发推送。新一轮覆盖执行记录时，上一轮仍可按原 dispatch ID 纠正历史。手动停止记为 `stopped`，无新推送，未增加表或字段。
+| 表 | v3 新增字段 | 用途 |
+|---|---|---|
+| `run_events` | `failure_code`, `failure_detail` | 固定失败分类和最多 240 字的白名单说明 |
+| `run_events` | `retry_dispatch_id`, `retry_of_event_id` | 父失败认领的子轮 ID，子轮对应的父事件 ID |
+| `todo_dispatches` | `parent_event_id`, `failure_code`, `failure_detail`, `execution_started`, `waiting_reply_offset`, `todo_identity`, `stop_request_id` | 父记录、执行证据、等待答复的读取起点、核对待办身份的摘要和停止请求标识 |
+
+- 开始执行使用 `BEGIN IMMEDIATE` 核对目标及任务键，重试同时检查最新失败及父认领。父认领、子轮历史和当前行同事务保存，提交后才调用执行器。写失败或锁繁忙时零派发。
+- 回执按 `dispatch_id` 匹配，同事务写当前状态和运行历史。旧回执只能修自己的历史。父记录状态、时间、原因保持。恢复旧待确认行保留已读和推送状态，待确认和停止不会主动推送。
+- 重开或桥接心跳恢复后，健康属主确认本轮处于 `running` 时，按同一 `dispatch_id` 事务恢复待确认派发及既有历史，再刷新机器人。`starting` 回执继续等待；有停止请求时保留令牌，除非收到该令牌对应的停止拒绝。旧派发或已终结的记录保持原状态。
+- 运行历史按 30 天和 500 条裁剪。待确认、执行中/停止中占位，以及与在途或待确认子轮关联的父记录免裁剪。仍使用普通关联字段和既有表。
+
+等待用户时记下对应会话的文件位置。恢复只读取此位置之后的新用户消息及回复。旧等待记录用匹配的桥接回执或可靠时间标记恢复读取起点。没有这些证据时，从当前会话文件末尾开始等待新回复。
+
+停止拒绝须匹配当前停止请求标识。普通待办保存身份摘要用于阻止同键的另一条待办被误重试，实际执行读取当前清单。

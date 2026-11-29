@@ -9,6 +9,8 @@ public protocol SecretStoreProtocol: Sendable {
 
 public enum SecretAccount {
     public static let webhookURL = "webhook_url"
+
+    static func webhookURL(for id: UUID) -> String { "\(webhookURL).\(id.uuidString.lowercased())" }
 }
 
 public final class KeychainSecretStore: SecretStoreProtocol, @unchecked Sendable {
@@ -25,11 +27,17 @@ public final class KeychainSecretStore: SecretStoreProtocol, @unchecked Sendable
             kSecAttrService as String: service,
             kSecAttrAccount as String: account
         ]
-        SecItemDelete(query as CFDictionary)
-        var attrs = query
-        attrs[kSecValueData as String] = data
-        attrs[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
-        let status = SecItemAdd(attrs as CFDictionary, nil)
+        let update = [kSecValueData as String: data] as CFDictionary
+        var status = SecItemUpdate(query as CFDictionary, update)
+        if status == errSecItemNotFound {
+            var attrs = query
+            attrs[kSecValueData as String] = data
+            attrs[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
+            status = SecItemAdd(attrs as CFDictionary, nil)
+            if status == errSecDuplicateItem {
+                status = SecItemUpdate(query as CFDictionary, update)
+            }
+        }
         guard status == errSecSuccess else {
             throw NSError(domain: "KeychainSecretStore", code: Int(status), userInfo: [
                 NSLocalizedDescriptionKey: "Keychain 写入失败（OSStatus=\(status)）"

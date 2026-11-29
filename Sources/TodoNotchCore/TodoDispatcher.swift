@@ -48,7 +48,7 @@ public enum TodoTargetResolver {
            let excerpt = findLmemoryExcerpt(prefix: prefix, vaultPath: vaultPath) {
             excerptPath = excerpt.path
             if !excerpt.agent.isEmpty {
-                agent = excerpt.agent
+                agent = excerpt.agent == "claude-code" ? "claude" : excerpt.agent
             }
             if !excerpt.sessionId.isEmpty {
                 fullSessionId = excerpt.sessionId
@@ -590,6 +590,15 @@ public enum ConversationTracker {
         return text
     }
 
+    private static func fileSizeBytes(_ path: String) -> UInt64 {
+        guard !path.isEmpty,
+              let attrs = try? FileManager.default.attributesOfItem(atPath: path),
+              let size = attrs[.size] as? NSNumber else {
+            return 0
+        }
+        return size.uint64Value
+    }
+
     public static func fileMtime(_ path: String) -> Int64 {
         guard !path.isEmpty,
               let attrs = try? FileManager.default.attributesOfItem(atPath: path),
@@ -605,6 +614,126 @@ public enum ConversationTracker {
         return errno == EPERM
     }
 
+    /// Check explicit in-flight markers in the original native conversation, without inspecting its message content.
+    public static func conversationIsInFlight(_ target: ResolvedTodoTarget) -> Bool {
+        guard target.sessionExists else { return false }
+        if target.agent == "antigravity" {
+            return antigravityTranscriptIsInFlight(path: target.transcriptPath)
+        }
+        guard target.agent == "codex",
+              let tail = readTailBytes(path: target.transcriptPath, maxBytes: 2_097_152) else { return false }
+        for line in tail.split(separator: "\n").reversed() {
+            guard let event = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any] else { continue }
+            if event["type"] as? String == "event_msg",
+               let payload = event["payload"] as? [String: Any], let type = payload["type"] as? String {
+                if type == "task_started" || type == "turn_started" { return true }
+                if ["task_complete", "turn_completed", "turn_aborted"].contains(type) { return false }
+            }
+        }
+        return false
+    }
+
+    public static func antigravityTranscriptIsInFlight(
+        path: String,
+        now: Int64 = Int64(Date().timeIntervalSince1970)
+    ) -> Bool {
+        guard !path.isEmpty, let tail = readTailBytes(path: path, maxBytes: 2_097_152) else { return false }
+        let mtime = fileMtime(path)
+        let recentlyUpdated = mtime > 0 && (now - mtime) <= 600
+        for line in tail.split(separator: "\n").reversed() {
+            guard let event = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any],
+                  let type = event["type"] as? String else { continue }
+            let status = event["status"] as? String ?? ""
+            if ["RUNNING", "QUEUED", "IN_PROGRESS"].contains(status) { return true }
+            if type == "ERROR_MESSAGE" || (type == "PLANNER_RESPONSE" && ["ERROR", "FAILED", "STOPPED"].contains(status)) {
+                return false
+            }
+            if type == "PLANNER_RESPONSE" || type == "NOTIFY_USER" {
+                let toolCalls = event["tool_calls"] as? [Any] ?? []
+                return !toolCalls.isEmpty && recentlyUpdated
+            }
+            return recentlyUpdated
+        }
+        return false
+    }
+
+    static func transcriptEnd(_ path: String) -> Int64? {
+        guard !path.isEmpty, let handle = try? FileHandle(forReadingFrom: URL(fileURLWithPath: path)) else { return nil }
+        defer { try? handle.close() }
+        return (try? handle.seekToEnd()).map(Int64.init)
+    }
+
+    static func replyToNewUserMessage(path: String, agent: String, after offset: Int64) -> String? {
+        guard !path.isEmpty, offset >= 0, let handle = try? FileHandle(forReadingFrom: URL(fileURLWithPath: path))
+        else { return nil }
+        defer { try? handle.close() }
+        guard (try? handle.seek(toOffset: UInt64(offset))) != nil,
+              let data = try? handle.read(upToCount: 2_097_153), data.count <= 2_097_152 else { return nil }
+        let appended = String(decoding: data, as: UTF8.self)
+        var sawUser = false
+        var reply: String?
+        for line in appended.split(separator: "\n") {
+            guard let event = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any] else { continue }
+            if agent == "codex", event["type"] as? String == "event_msg",
+               let payload = event["payload"] as? [String: Any] {
+                if payload["type"] as? String == "user_message" { sawUser = true; reply = nil }
+                if payload["type"] as? String == "task_complete", sawUser { reply = payload["last_agent_message"] as? String }
+            } else if agent == "antigravity", let type = event["type"] as? String {
+                if type == "USER_INPUT" {
+                    sawUser = true
+                    reply = nil
+                } else if sawUser, type != "SYSTEM_MESSAGE" {
+                    let terminal = ["PLANNER_RESPONSE", "NOTIFY_USER"].contains(type)
+                        && event["status"] as? String == "DONE"
+                        && (event["tool_calls"] as? [Any] ?? []).isEmpty
+                        && event["step_index"] is Int
+                    reply = terminal ? event["content"] as? String : nil
+                }
+            } else if agent != "codex" && agent != "antigravity" {
+                let message = event["message"] as? [String: Any] ?? event
+                let role = message["role"] as? String ?? event["type"] as? String
+                if role == "user", !extractContentText(message["content"]).isEmpty {
+                    sawUser = true
+                    reply = nil
+                } else if role == "assistant", sawUser {
+                    let terminal = message["stop_reason"] as? String == "end_turn"
+                    reply = terminal ? extractContentText(message["content"]) : nil
+                }
+            }
+        }
+        return reply?.isEmpty == false ? reply : nil
+    }
+
+    public static func legacyWaitingReplyOffset(for record: TodoDispatchRecord) -> Int64? {
+        if record.agent == "antigravity",
+           let receipt = TodoDispatchRunner.readBridgeResult(dispatchId: record.dispatchId), receipt.status == "completed",
+           let evidence = receipt.replyEvidence,
+           TodoDispatchRunner.antigravityCompletion(receipt, transcriptPath: record.transcriptPath).status == .needsAttention,
+           let offset = Int64(exactly: evidence.offset), offset <= Int64.max - Int64(evidence.length) {
+            return offset + Int64(evidence.length)
+        }
+        guard let end = transcriptEnd(record.transcriptPath), end > 0,
+              let handle = try? FileHandle(forReadingFrom: URL(fileURLWithPath: record.transcriptPath)) else { return nil }
+        defer { try? handle.close() }
+        let start = max(0, end - 2_097_152)
+        guard (try? handle.seek(toOffset: UInt64(start))) != nil,
+              let data = try? handle.read(upToCount: 2_097_152) else { return nil }
+        let seconds = max(record.lastTranscriptMtime, record.updatedAt)
+        let timestamp = ISO8601DateFormatter()
+        timestamp.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        var position = start
+        for line in data.split(separator: 10, omittingEmptySubsequences: false) {
+            let offset = position
+            position += Int64(line.count + 1)
+            guard let object = try? JSONSerialization.jsonObject(with: Data(line)) as? [String: Any],
+                  let raw = object["timestamp"] as? String,
+                  let date = timestamp.date(from: raw) ?? ISO8601DateFormatter().date(from: raw),
+                  date.timeIntervalSince1970 >= Double(seconds + 1) else { continue }
+            return offset
+        }
+        return end
+    }
+
     public static func readConversationTurns(
         agent: String,
         transcriptPath: String,
@@ -615,15 +744,21 @@ public enum ConversationTracker {
     ) -> [ConversationTurn] {
         var rawTurns: [(String, String)] = []
 
-        if !transcriptPath.isEmpty, FileManager.default.fileExists(atPath: transcriptPath),
-           let tail = readTailBytes(path: transcriptPath) {
-            switch agent.lowercased() {
-            case "antigravity":
-                rawTurns = parseAntigravityTurns(tail)
-            case "codex":
-                rawTurns = parseCodexTurns(tail)
-            default:
-                rawTurns = parseClaudeOrCursorTurns(tail)
+        if !transcriptPath.isEmpty, FileManager.default.fileExists(atPath: transcriptPath) {
+            let totalSize = fileSizeBytes(transcriptPath)
+            for window in [524_288, 2_097_152, 8_388_608] {
+                guard let tail = readTailBytes(path: transcriptPath, maxBytes: window) else { break }
+                switch agent.lowercased() {
+                case "antigravity":
+                    rawTurns = parseAntigravityTurns(tail)
+                case "codex":
+                    rawTurns = parseCodexTurns(tail)
+                default:
+                    rawTurns = parseClaudeOrCursorTurns(tail)
+                }
+                if rawTurns.count >= maxTurns || totalSize <= UInt64(window) {
+                    break
+                }
             }
         }
 
@@ -694,7 +829,9 @@ public enum ConversationTracker {
                         events.append(("user", cleaned))
                     }
                 } else if role == "assistant" {
-                    events.append(("assistant", txt))
+                    if !isAssistantNoise(txt) {
+                        events.append(("assistant", txt))
+                    }
                 }
             } else if typ == "event_msg", let et = pl["type"] as? String {
                 if et == "user_message", let msg = pl["message"] as? String {
@@ -704,10 +841,10 @@ public enum ConversationTracker {
                     }
                 } else if et == "agent_message", let msg = pl["message"] as? String {
                     let trimmed = msg.trimmingCharacters(in: .whitespacesAndNewlines)
-                    if !trimmed.isEmpty { events.append(("assistant", trimmed)) }
+                    if !isAssistantNoise(trimmed) { events.append(("assistant", trimmed)) }
                 } else if et == "task_complete", let msg = pl["last_agent_message"] as? String {
                     let trimmed = msg.trimmingCharacters(in: .whitespacesAndNewlines)
-                    if !trimmed.isEmpty { events.append(("assistant", trimmed)) }
+                    if !isAssistantNoise(trimmed) { events.append(("assistant", trimmed)) }
                 }
             }
         }
@@ -864,6 +1001,23 @@ public enum ConversationTracker {
         return s
     }
 
+    static func readExcerptTurns(excerptPath: String, maxTurns: Int = 12) -> [ConversationTurn] {
+        guard !excerptPath.isEmpty,
+              let excerptText = try? String(contentsOfFile: excerptPath, encoding: .utf8) else {
+            return []
+        }
+        let parsed = parseLmemoryExcerptTurns(excerptText)
+        return Array(parsed.suffix(maxTurns)).enumerated().map { idx, pair in
+            ConversationTurn(id: idx, role: pair.0, text: pair.1)
+        }
+    }
+
+    private static func isAssistantNoise(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty { return true }
+        return trimmed.hasPrefix("::browser-complete{") && trimmed.hasSuffix("}")
+    }
+
     private static func isSystemNoise(_ text: String) -> Bool {
         let prefixes = [
             "# AGENTS.md", "<environment_context", "<permissions instructions",
@@ -953,7 +1107,8 @@ public final class TodoDispatchRunner: @unchecked Sendable {
         let dispatchId: String
         var cancelled: Bool = false
         var pid: Int32 = 0
-        var onCancel: (@Sendable () -> Void)?
+        var onCancel: (@Sendable (String?) -> Void)?
+        var stopRequestId: String?
 
         init(dispatchId: String) {
             self.dispatchId = dispatchId
@@ -976,24 +1131,25 @@ public final class TodoDispatchRunner: @unchecked Sendable {
     }
 
     @discardableResult
-    public func cancel(recordKey: String, dispatchId: String? = nil, fallbackPid: Int32 = 0) -> Bool {
+    public func cancel(recordKey: String, dispatchId: String? = nil, fallbackPid: Int32 = 0, stopRequestId: String? = nil) -> Bool {
         runsLock.lock()
         let handle = activeRuns[recordKey]
         if let dispatchId, handle?.dispatchId != dispatchId {
             runsLock.unlock()
             return false
         }
-        var cancelAction: (@Sendable () -> Void)?
+        var cancelAction: (@Sendable (String?) -> Void)?
         var activePid: Int32 = 0
         if let handle {
             handle.cancelled = true
+            handle.stopRequestId = stopRequestId
             cancelAction = handle.onCancel
             activePid = handle.pid
         }
         runsLock.unlock()
 
         if let cancelAction {
-            cancelAction()
+            cancelAction(stopRequestId)
             return true
         }
         let targetPid = activePid > 0 ? activePid : fallbackPid
@@ -1012,17 +1168,19 @@ public final class TodoDispatchRunner: @unchecked Sendable {
         return true
     }
 
-    private func updateRunCancel(recordKey: String, dispatchId: String, pid: Int32 = 0, onCancel: @escaping @Sendable () -> Void) {
+    private func updateRunCancel(recordKey: String, dispatchId: String, pid: Int32 = 0, onCancel: @escaping @Sendable (String?) -> Void) {
         runsLock.lock()
         var alreadyCancelled = false
+        var stopRequestId: String?
         if let handle = activeRuns[recordKey], handle.dispatchId == dispatchId {
             if pid > 0 { handle.pid = pid }
             handle.onCancel = onCancel
             alreadyCancelled = handle.cancelled
+            stopRequestId = handle.stopRequestId
         }
         runsLock.unlock()
         if alreadyCancelled {
-            onCancel()
+            onCancel(stopRequestId)
         }
     }
 
@@ -1038,6 +1196,7 @@ public final class TodoDispatchRunner: @unchecked Sendable {
         defer { runsLock.unlock() }
         if let handle = activeRuns[recordKey], handle.dispatchId == dispatchId {
             handle.cancelled = false
+            handle.stopRequestId = nil
         }
     }
 
@@ -1522,6 +1681,17 @@ public final class TodoDispatchRunner: @unchecked Sendable {
         return out
     }
 
+    /// Occupies the in-process lock. A second reserve for the same key is rejected.
+    @discardableResult
+    func reserveRun(recordKey: String, dispatchId: String) -> Bool {
+        registerRun(recordKey: recordKey, dispatchId: dispatchId)
+    }
+
+    func releaseReservedRun(recordKey: String, dispatchId: String) {
+        unregisterRun(recordKey: recordKey, dispatchId: dispatchId)
+    }
+
+    @discardableResult
     public func dispatch(
         item: TodoItem,
         vaultPath: String,
@@ -1530,8 +1700,8 @@ public final class TodoDispatchRunner: @unchecked Sendable {
         requireDesktopSession: Bool = false,
         onStarted: @escaping @Sendable (TodoDispatchRecord) -> Void,
         onCompleted: @escaping @Sendable (TodoDispatchRecord) -> Void
-    ) {
-        guard registerRun(recordKey: item.todoKey, dispatchId: dispatchId) else { return }
+    ) -> Bool {
+        guard registerRun(recordKey: item.todoKey, dispatchId: dispatchId) else { return false }
         DispatchQueue.global(qos: .userInitiated).async {
             let complete: @Sendable (TodoDispatchRecord) -> Void = { record in
                 self.unregisterRun(recordKey: item.todoKey, dispatchId: dispatchId)
@@ -1555,8 +1725,10 @@ public final class TodoDispatchRunner: @unchecked Sendable {
                 onCompleted: complete
             )
         }
+        return true
     }
 
+    @discardableResult
     public func dispatchScheduledTask(
         task: MonitoredTask,
         logDir: URL,
@@ -1565,8 +1737,8 @@ public final class TodoDispatchRunner: @unchecked Sendable {
         requireDesktopSession: Bool = false,
         onStarted: @escaping @Sendable (TodoDispatchRecord) -> Void,
         onCompleted: @escaping @Sendable (TodoDispatchRecord) -> Void
-    ) {
-        guard registerRun(recordKey: task.taskKey, dispatchId: dispatchId) else { return }
+    ) -> Bool {
+        guard registerRun(recordKey: task.taskKey, dispatchId: dispatchId) else { return false }
         DispatchQueue.global(qos: .userInitiated).async {
             let complete: @Sendable (TodoDispatchRecord) -> Void = { record in
                 self.unregisterRun(recordKey: task.taskKey, dispatchId: dispatchId)
@@ -1586,7 +1758,7 @@ public final class TodoDispatchRunner: @unchecked Sendable {
                     summary: "Unsupported or empty scheduled task config",
                     dispatchedAt: now,
                     updatedAt: now
-                ))
+                ).recordingFailure(.configInvalid))
                 return
             }
             var targetTranscript = ""
@@ -1637,6 +1809,7 @@ public final class TodoDispatchRunner: @unchecked Sendable {
                 onCompleted: complete
             )
         }
+        return true
     }
 
     public struct BridgeReplyEvidence: Equatable, Sendable {
@@ -1653,10 +1826,14 @@ public final class TodoDispatchRunner: @unchecked Sendable {
         public let stopRequestId: String
         public let replyEvidence: BridgeReplyEvidence?
         public let updatedAt: Int64?
+        public let failureCode: LocalFailureCode?
+        public let executionStarted: Bool
+        public let runState: String
 
         public init(
             status: String, conversationId: String, error: String, bridgeInstance: String = "",
-            stopRequestId: String = "", replyEvidence: BridgeReplyEvidence? = nil, updatedAt: Int64? = nil
+            stopRequestId: String = "", replyEvidence: BridgeReplyEvidence? = nil, updatedAt: Int64? = nil,
+            failureCode: LocalFailureCode? = nil, executionStarted: Bool = false, runState: String = ""
         ) {
             self.status = status
             self.conversationId = conversationId
@@ -1665,6 +1842,22 @@ public final class TodoDispatchRunner: @unchecked Sendable {
             self.stopRequestId = stopRequestId
             self.replyEvidence = replyEvidence
             self.updatedAt = updatedAt
+            self.failureCode = failureCode
+            self.executionStarted = executionStarted
+            self.runState = runState
+        }
+
+        /// Legacy generic errors and timeouts cannot prove that submission had no effect.
+        public var terminalFailure: LocalFailureCode? {
+            if status == "unconfirmed" { return .pendingConfirmation }
+            guard status == "failed" else { return nil }
+            if runState == "TIMEOUT" || runState == "ERROR" { return .pendingConfirmation }
+            switch failureCode {
+            case .rejected, .configInvalid, .runtimeUnavailable, .executionError, .pendingConfirmation:
+                return failureCode
+            default:
+                return .executionError
+            }
         }
     }
 
@@ -1676,7 +1869,8 @@ public final class TodoDispatchRunner: @unchecked Sendable {
 
     public static func isAntigravityBridgeHealthy(
         bridgeDir: URL = defaultBridgeDir(),
-        now: Int64 = Int64(Date().timeIntervalSince1970)
+        now: Int64 = Int64(Date().timeIntervalSince1970),
+        expectedInstance: String? = nil
     ) -> Bool {
         let statusURL = bridgeDir.appendingPathComponent("agy-bridge-status.json")
         guard let data = try? Data(contentsOf: statusURL),
@@ -1685,6 +1879,11 @@ public final class TodoDispatchRunner: @unchecked Sendable {
               let pid = (obj["pid"] as? NSNumber)?.int32Value,
               let updatedAt = (obj["updated_at"] as? NSNumber)?.int64Value else {
             return false
+        }
+        if let expectedInstance {
+            guard UUID(uuidString: expectedInstance) != nil,
+                  obj["bridge_instance"] as? String == expectedInstance,
+                  obj["stop_protocol"] as? Int == 2 else { return false }
         }
         guard (now - updatedAt) <= 30 else { return false }
         return ConversationTracker.isProcessAlive(pid)
@@ -1705,13 +1904,13 @@ public final class TodoDispatchRunner: @unchecked Sendable {
     }
 
     public static let unconfirmedAntigravitySummary = "Antigravity Desktop did not confirm the final state"
+    public static let unconfirmedCodexSummary = "Codex did not confirm the final state"
 
     public static func canStopAntigravityBridgeDispatch(dispatchId: String, bridgeDir: URL = defaultBridgeDir()) -> Bool {
         guard UUID(uuidString: dispatchId) != nil,
-              isAntigravityBridgeHealthy(bridgeDir: bridgeDir),
-              let owner = bridgeStopOwner(bridgeDir: bridgeDir),
               let result = readBridgeResult(bridgeDir: bridgeDir, dispatchId: dispatchId) else { return false }
-        return ["starting", "running"].contains(result.status) && result.bridgeInstance == owner
+        return ["starting", "running"].contains(result.status)
+            && isAntigravityBridgeHealthy(bridgeDir: bridgeDir, expectedInstance: result.bridgeInstance)
     }
 
     private static func bridgeStopPath(bridgeDir: URL, dispatchId: String) -> URL {
@@ -1721,7 +1920,8 @@ public final class TodoDispatchRunner: @unchecked Sendable {
     public static func requestAntigravityBridgeStop(
         dispatchId: String,
         bridgeDir: URL = defaultBridgeDir(),
-        expectedOwner: String? = nil
+        expectedOwner: String? = nil,
+        requestId: String? = nil
     ) -> String? {
         guard UUID(uuidString: dispatchId) != nil,
               isAntigravityBridgeHealthy(bridgeDir: bridgeDir),
@@ -1737,9 +1937,10 @@ public final class TodoDispatchRunner: @unchecked Sendable {
            let pending = try? JSONSerialization.jsonObject(with: data) as? [String: String],
            pending["bridge_instance"] == owner,
            let existing = pending["stop_request_id"], UUID(uuidString: existing) != nil {
-            return existing
+            return requestId == nil || requestId == existing ? existing : nil
         }
-        let requestId = UUID().uuidString.lowercased()
+        let requestId = requestId ?? UUID().uuidString.lowercased()
+        guard UUID(uuidString: requestId) != nil else { return nil }
         do {
             try FileManager.default.createDirectory(
                 at: path.deletingLastPathComponent(), withIntermediateDirectories: true,
@@ -1761,7 +1962,8 @@ public final class TodoDispatchRunner: @unchecked Sendable {
     ) -> BridgeResult? {
         let resURL = bridgeDir.appendingPathComponent("results/\(dispatchId).json")
         guard let data = try? Data(contentsOf: resURL),
-              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              (obj["dispatch_id"] as? String).map({ $0 == dispatchId }) ?? true else {
             return nil
         }
         var replyEvidence: BridgeReplyEvidence?
@@ -1778,7 +1980,10 @@ public final class TodoDispatchRunner: @unchecked Sendable {
             bridgeInstance: (obj["bridge_instance"] as? String) ?? "",
             stopRequestId: (obj["stop_request_id"] as? String) ?? "",
             replyEvidence: replyEvidence,
-            updatedAt: (obj["updated_at"] as? NSNumber)?.int64Value
+            updatedAt: (obj["updated_at"] as? NSNumber)?.int64Value,
+            failureCode: (obj["failure_code"] as? String).flatMap(LocalFailureCode.init(rawValue:)),
+            executionStarted: obj["execution_started"] as? Bool ?? false,
+            runState: obj["run_state"] as? String ?? ""
         )
     }
 
@@ -1954,7 +2159,7 @@ public final class TodoDispatchRunner: @unchecked Sendable {
                 agent: target.agent, sessionId: "", cwd: target.cwd, status: .failed,
                 summary: "Open Antigravity Desktop and enable the updated TodoNotch bridge to run this task",
                 dispatchedAt: now, updatedAt: now
-            ))
+            ).recordingFailure(.runtimeUnavailable))
             return
         }
 
@@ -1977,7 +2182,7 @@ public final class TodoDispatchRunner: @unchecked Sendable {
                 dispatchedAt: now,
                 updatedAt: now
             )
-            onCompleted(failRec)
+            onCompleted(failRec.recordingFailure(.runtimeUnavailable))
             return
         }
 
@@ -2007,7 +2212,7 @@ public final class TodoDispatchRunner: @unchecked Sendable {
                 agent: target.agent, sessionId: "", cwd: target.cwd, status: .failed,
                 summary: "Could not start Codex app-server for a desktop session",
                 dispatchedAt: now, updatedAt: now
-            ))
+            ).recordingFailure(.runtimeUnavailable))
             return
         }
 
@@ -2042,7 +2247,7 @@ public final class TodoDispatchRunner: @unchecked Sendable {
 
         func attachTreeCancel(pid: Int32, proc: Process?) {
             guard pid > 0 || proc != nil else { return }
-            self.updateRunCancel(recordKey: recordKey, dispatchId: dispatchId, pid: pid) {
+            self.updateRunCancel(recordKey: recordKey, dispatchId: dispatchId, pid: pid) { _ in
                 DispatchQueue.global(qos: .utility).async {
                     if pid > 0 {
                         _ = Self.terminateProcessTreeAndWait(pid, graceSeconds: 1.5)
@@ -2053,7 +2258,7 @@ public final class TodoDispatchRunner: @unchecked Sendable {
             }
         }
 
-        var (exitCode, stdoutData) = self.runProcess(
+        var (exitCode, stdoutData, interrupted) = self.runProcess(
             executable: cmd.executable,
             arguments: cmd.arguments,
             cwd: target.cwd,
@@ -2061,6 +2266,7 @@ public final class TodoDispatchRunner: @unchecked Sendable {
             logFileURL: logFileURL,
             onLaunched: { pid, proc in
                 initialRec.pid = pid
+                initialRec.executionStarted = initialRec.executionStarted || pid > 0
                 attachTreeCancel(pid: pid, proc: proc)
                 onStarted(initialRec)
             }
@@ -2069,7 +2275,7 @@ public final class TodoDispatchRunner: @unchecked Sendable {
         var activeTarget = target
         if !isCancelled(recordKey: recordKey, dispatchId: dispatchId),
            allowAntigravityNewSessionFallback,
-           exitCode != 0, target.agent == "antigravity", target.sessionExists,
+           !interrupted, exitCode != 0, target.agent == "antigravity", target.sessionExists,
            let outStr = String(data: stdoutData, encoding: .utf8),
            outStr.lowercased().contains("not_found") {
             activeTarget = ResolvedTodoTarget(
@@ -2091,7 +2297,7 @@ public final class TodoDispatchRunner: @unchecked Sendable {
                 outputFile: outputFileURL.path,
                 accessGrants: accessGrants
             )
-            (exitCode, stdoutData) = self.runProcess(
+            (exitCode, stdoutData, interrupted) = self.runProcess(
                 executable: retryCmd.executable,
                 arguments: retryCmd.arguments,
                 cwd: activeTarget.cwd,
@@ -2099,13 +2305,14 @@ public final class TodoDispatchRunner: @unchecked Sendable {
                 logFileURL: logFileURL,
                 onLaunched: { pid, proc in
                     initialRec.pid = pid
+                    initialRec.executionStarted = initialRec.executionStarted || pid > 0
                     initialRec.sessionId = ""
                     attachTreeCancel(pid: pid, proc: proc)
                     onStarted(initialRec)
                 }
             )
         } else if !isCancelled(recordKey: recordKey, dispatchId: dispatchId),
-                  exitCode != 0, target.agent == "codex", target.sessionExists {
+                  !interrupted, exitCode != 0, target.agent == "codex", target.sessionExists {
             // Codex Desktop (ChatGPT.app) holds an active writer lock on open threads.
             // Fall back to `codex exec fork` (keeps thread context), then fresh `codex exec`.
             let outStr = String(decoding: stdoutData, as: UTF8.self)
@@ -2125,7 +2332,7 @@ public final class TodoDispatchRunner: @unchecked Sendable {
                     prompt: prompt,
                     outputFile: outputFileURL.path
                 )
-                (exitCode, stdoutData) = self.runProcess(
+                (exitCode, stdoutData, interrupted) = self.runProcess(
                     executable: forkCmd.executable,
                     arguments: forkCmd.arguments,
                     cwd: activeTarget.cwd,
@@ -2133,12 +2340,13 @@ public final class TodoDispatchRunner: @unchecked Sendable {
                     logFileURL: logFileURL,
                     onLaunched: { pid, proc in
                         initialRec.pid = pid
+                        initialRec.executionStarted = initialRec.executionStarted || pid > 0
                         initialRec.sessionId = ""
                         attachTreeCancel(pid: pid, proc: proc)
                         onStarted(initialRec)
                     }
                 )
-                if !isCancelled(recordKey: recordKey, dispatchId: dispatchId), exitCode != 0 {
+                if !isCancelled(recordKey: recordKey, dispatchId: dispatchId), !interrupted, exitCode != 0 {
                     let freshCmd = Self.buildCommand(
                         agent: "codex",
                         executable: executable,
@@ -2146,7 +2354,7 @@ public final class TodoDispatchRunner: @unchecked Sendable {
                         prompt: prompt,
                         outputFile: outputFileURL.path
                     )
-                    (exitCode, stdoutData) = self.runProcess(
+                    (exitCode, stdoutData, interrupted) = self.runProcess(
                         executable: freshCmd.executable,
                         arguments: freshCmd.arguments,
                         cwd: activeTarget.cwd,
@@ -2154,6 +2362,7 @@ public final class TodoDispatchRunner: @unchecked Sendable {
                         logFileURL: logFileURL,
                         onLaunched: { pid, proc in
                             initialRec.pid = pid
+                            initialRec.executionStarted = initialRec.executionStarted || pid > 0
                             initialRec.sessionId = ""
                             attachTreeCancel(pid: pid, proc: proc)
                             onStarted(initialRec)
@@ -2249,25 +2458,33 @@ public final class TodoDispatchRunner: @unchecked Sendable {
             lastTranscriptMtime: ConversationTracker.fileMtime(finalTranscript),
             pid: 0
         )
-        onCompleted(completedRec)
+        if interrupted {
+            var uncertain = completedRec
+            uncertain.executionStarted = initialRec.executionStarted
+            onCompleted(uncertain.recordingFailure(.pendingConfirmation))
+        } else {
+            onCompleted(completedRec.recordingOutcome(executionStarted: initialRec.executionStarted))
+        }
     }
 
     /// Runs Codex via official `codex app-server` JSON-RPC so threads are created with
     /// `source = "vscode"` and appear live in Codex Desktop's sidebar.
     /// Returns `false` only if spawning `codex app-server` itself fails.
-    private static func readCodexPipe(
-        _ handle: FileHandle, process: Process, drainUntil: inout ContinuousClock.Instant?
-    ) -> Data {
+    private static func readProcessPipe(
+        _ handle: FileHandle, process: Process, drainUntil: inout ContinuousClock.Instant?,
+        stopReadingAt: ContinuousClock.Instant? = nil
+    ) -> (data: Data, truncated: Bool) {
         var descriptor = pollfd(fd: handle.fileDescriptor, events: Int16(POLLIN), revents: 0)
         while true {
+            if let stopReadingAt, ContinuousClock.now >= stopReadingAt { return (Data(), true) }
             if !process.isRunning {
                 let deadline = drainUntil ?? ContinuousClock.now + .milliseconds(250)
                 drainUntil = deadline
-                if ContinuousClock.now >= deadline { return Data() }
+                if ContinuousClock.now >= deadline { return (Data(), true) }
             }
             let result = Darwin.poll(&descriptor, 1, 100)
-            if result > 0 { return handle.availableData }
-            if result < 0, errno != EINTR { return Data() }
+            if result > 0 { return (handle.availableData, false) }
+            if result < 0, errno != EINTR { return (Data(), true) }
         }
     }
 
@@ -2420,7 +2637,7 @@ public final class TodoDispatchRunner: @unchecked Sendable {
         }
         if !proc.isRunning { DispatchQueue.global(qos: .utility).async(execute: terminate) }
         let input = CodexInput(stdin: stdinPipe.fileHandleForWriting, terminate: terminate)
-        updateRunCancel(recordKey: recordKey, dispatchId: dispatchId, pid: pid) { input.stop() }
+        updateRunCancel(recordKey: recordKey, dispatchId: dispatchId, pid: pid) { _ in input.stop() }
 
         let logBuffer = LockedLines()
         func appendLog(_ line: String) {
@@ -2436,7 +2653,7 @@ public final class TodoDispatchRunner: @unchecked Sendable {
             var stderr = Data()
             var drainUntil: ContinuousClock.Instant?
             while true {
-                let chunk = Self.readCodexPipe(stderrPipe.fileHandleForReading, process: proc, drainUntil: &drainUntil)
+                let chunk = Self.readProcessPipe(stderrPipe.fileHandleForReading, process: proc, drainUntil: &drainUntil).data
                 if chunk.isEmpty { break }
                 stderr.append(contentsOf: chunk.prefix(max(0, 4096 - stderr.count)))
             }
@@ -2452,6 +2669,7 @@ public final class TodoDispatchRunner: @unchecked Sendable {
         var readBuffer = Data()
         var scanOffset = 0
         var stdoutDrainUntil: ContinuousClock.Instant?
+        let runDeadline = ContinuousClock.now + .seconds(1800)
         func readNextJSONObject() -> [String: Any]? {
             let fh = stdoutPipe.fileHandleForReading
             while true {
@@ -2469,7 +2687,9 @@ public final class TodoDispatchRunner: @unchecked Sendable {
                     continue
                 }
                 scanOffset = readBuffer.count
-                let chunk = Self.readCodexPipe(fh, process: proc, drainUntil: &stdoutDrainUntil)
+                let chunk = Self.readProcessPipe(
+                    fh, process: proc, drainUntil: &stdoutDrainUntil, stopReadingAt: runDeadline
+                ).data
                 if chunk.isEmpty {
                     if !readBuffer.isEmpty {
                         let tail = readBuffer
@@ -2493,47 +2713,38 @@ public final class TodoDispatchRunner: @unchecked Sendable {
         var completedTurn: (turnId: String, status: String, assistantText: String, errorMessage: String)?
         var topLevelError = ""
 
-        func processNotification(_ msg: [String: Any], targetThreadId: String = "") {
-            let method = (msg["method"] as? String) ?? ""
-            if method == "turn/started",
-               let params = msg["params"] as? [String: Any],
-               let turn = params["turn"] as? [String: Any],
-               let tid = turn["id"] as? String, !tid.isEmpty {
-                let eventThread = (params["threadId"] as? String) ?? ""
-                if targetThreadId.isEmpty || eventThread.isEmpty || eventThread == targetThreadId {
-                    if startedTurnId.isEmpty {
-                        startedTurnId = tid
-                        input.identifyTurn(threadId: eventThread.isEmpty ? targetThreadId : eventThread, turnId: tid)
-                    }
+        func processNotification(_ message: [String: Any], threadId: String) {
+            guard let params = message["params"] as? [String: Any],
+                  (params["threadId"] as? String).map({ $0 == threadId }) ?? true else { return }
+            if let outcome = Self.parseCodexAppServerTurnCompleted(message) {
+                guard outcome.turnId == startedTurnId,
+                      ["completed", "failed", "interrupted"].contains(outcome.status) else { return }
+                completedTurn = outcome
+                return
+            }
+            guard params["turnId"] as? String == startedTurnId else { return }
+            switch message["method"] as? String {
+            case "item/completed":
+                if let item = params["item"] as? [String: Any], item["type"] as? String == "agentMessage",
+                   let text = item["text"] as? String {
+                    let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !trimmed.isEmpty { streamedAgentMessage = trimmed }
                 }
-            } else if method == "item/completed",
-               let params = msg["params"] as? [String: Any],
-               let item = params["item"] as? [String: Any],
-               (item["type"] as? String) == "agentMessage",
-               let text = item["text"] as? String {
-                let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !trimmed.isEmpty { streamedAgentMessage = trimmed }
-            } else if let parsedTurn = Self.parseCodexAppServerTurnCompleted(msg) {
-                let eventThread = ((msg["params"] as? [String: Any])?["threadId"] as? String) ?? ""
-                let threadMatches = targetThreadId.isEmpty || eventThread.isEmpty || eventThread == targetThreadId
-                let turnMatches = parsedTurn.turnId.isEmpty || startedTurnId.isEmpty || parsedTurn.turnId == startedTurnId
-                if threadMatches && turnMatches && parsedTurn.status != "inProgress" {
-                    completedTurn = parsedTurn
+            case "error":
+                if let error = params["error"] as? [String: Any], let text = error["message"] as? String {
+                    topLevelError = text
                 }
-            } else if method == "error",
-                      let params = msg["params"] as? [String: Any],
-                      let errObj = params["error"] as? [String: Any],
-                      let errMsg = errObj["message"] as? String, !errMsg.isEmpty {
-                topLevelError = errMsg
+            default:
+                break
             }
         }
 
-        func readUntilResponse(id targetId: Int, targetThreadId: String = "") -> [String: Any]? {
-            while let msg = readNextJSONObject() {
-                if let respId = (msg["id"] as? NSNumber)?.intValue, respId == targetId {
-                    return msg
+        func readUntilResponse(id targetId: Int, onNotification: (([String: Any]) -> Void)? = nil) -> [String: Any]? {
+            while let message = readNextJSONObject() {
+                if let responseId = (message["id"] as? NSNumber)?.intValue, responseId == targetId {
+                    return message
                 }
-                processNotification(msg, targetThreadId: targetThreadId)
+                onNotification?(message)
             }
             return nil
         }
@@ -2573,8 +2784,7 @@ public final class TodoDispatchRunner: @unchecked Sendable {
                 startedAt: startedAt
             )
             if !cleanedUp {
-                record.status = .failed
-                record.summary = "Codex stopped responding but child-process cleanup could not be confirmed"
+                record = record.recordingFailure(.pendingConfirmation)
             }
             onCompleted(record)
         }
@@ -2584,13 +2794,14 @@ public final class TodoDispatchRunner: @unchecked Sendable {
         }
 
         func finishWithFailure(
-            _ message: String, treatCancelAsStopped: Bool = true,
+            _ message: String, code: LocalFailureCode = .runtimeUnavailable, executionStarted: Bool = false,
             sessionId: String = target.sessionId, transcriptPath: String = target.transcriptPath
         ) {
-            if treatCancelAsStopped && isCancelled(recordKey: recordKey, dispatchId: dispatchId) {
+            if code == .runtimeUnavailable && isCancelled(recordKey: recordKey, dispatchId: dispatchId) {
                 finishStopped(sessionId: sessionId, transcriptPath: transcriptPath)
                 return
             }
+            appendLog(message)
             cleanupProcess()
             let doneTime = Int64(Date().timeIntervalSince1970)
             onCompleted(TodoDispatchRecord(
@@ -2608,10 +2819,13 @@ public final class TodoDispatchRunner: @unchecked Sendable {
                 dispatchedAt: startedAt,
                 updatedAt: doneTime,
                 lastTranscriptMtime: ConversationTracker.fileMtime(transcriptPath),
-                pid: 0
-            ))
+                pid: 0, executionStarted: executionStarted
+            ).recordingFailure(code))
         }
 
+        var turnMayHaveBeenSubmitted = false
+        var submittedSessionId = target.sessionId
+        var submittedTranscript = target.transcriptPath
         do {
             // 1. Initialize handshake
             try sendRPC([
@@ -2735,6 +2949,9 @@ public final class TodoDispatchRunner: @unchecked Sendable {
             ))
 
             // The start response may arrive after the user clicks Stop. Keep reading to get its turn ID.
+            submittedSessionId = finalSessionId
+            submittedTranscript = finalTranscript
+            turnMayHaveBeenSubmitted = true
             guard try input.startTurn([
                 "id": 5,
                 "method": "turn/start",
@@ -2748,25 +2965,36 @@ public final class TodoDispatchRunner: @unchecked Sendable {
                 finishStopped(sessionId: finalSessionId, transcriptPath: finalTranscript)
                 return true
             }
-            let turnStartResp = readUntilResponse(id: 5, targetThreadId: finalSessionId)
-            if turnStartResp == nil || turnStartResp?["error"] != nil {
+            // Notifications can precede the response, but only the RPC response identifies this turn.
+            var buffered: [[String: Any]] = []
+            let turnStartResp = readUntilResponse(id: 5) { message in
+                guard ["turn/completed", "item/completed", "error"].contains(message["method"] as? String ?? "")
+                else { return }
+                if buffered.count == 128 { buffered.removeFirst() }
+                buffered.append(message)
+            }
+            guard let turn = (turnStartResp?["result"] as? [String: Any])?["turn"] as? [String: Any],
+                  let turnId = turn["id"] as? String, !turnId.isEmpty else {
                 finishWithFailure(
                     "Codex turn/start failed: \(rpcErrorMessage(turnStartResp))",
-                    treatCancelAsStopped: false,
-                    sessionId: finalSessionId,
-                    transcriptPath: finalTranscript
+                    code: turnStartResp?["error"] != nil ? .rejected : .pendingConfirmation,
+                    sessionId: finalSessionId, transcriptPath: finalTranscript
                 )
                 return true
             }
-            if let turnObj = (turnStartResp?["result"] as? [String: Any])?["turn"] as? [String: Any],
-               let tid = turnObj["id"] as? String, !tid.isEmpty, startedTurnId.isEmpty {
-                startedTurnId = tid
-                input.identifyTurn(threadId: finalSessionId, turnId: tid)
-            }
+            startedTurnId = turnId
+            input.identifyTurn(threadId: finalSessionId, turnId: turnId)
+            for message in buffered { processNotification(message, threadId: finalSessionId) }
+            onStarted(TodoDispatchRecord(
+                todoKey: recordKey, dispatchId: dispatchId, project: project, todoText: displayText,
+                agent: "codex", sessionId: finalSessionId, cwd: target.cwd, transcriptPath: finalTranscript,
+                logPath: logFileURL.path, status: .running, dispatchedAt: startedAt, updatedAt: startedAt,
+                lastTranscriptMtime: preRunMtime, pid: pid, executionStarted: !startedTurnId.isEmpty
+            ))
 
             while completedTurn == nil {
                 guard let msg = readNextJSONObject() else { break }
-                processNotification(msg, targetThreadId: finalSessionId)
+                processNotification(msg, threadId: finalSessionId)
             }
 
             if proc.isRunning, completedTurn != nil {
@@ -2822,12 +3050,31 @@ public final class TodoDispatchRunner: @unchecked Sendable {
             )
             let stopUnconfirmed = isCancelled(recordKey: recordKey, dispatchId: dispatchId)
                 && completedTurn?.status != "completed"
+            let lostReceipt = completedTurn == nil || stopUnconfirmed || !cleanedUp
+            if lostReceipt && completedTurn?.status != "failed" {
+                onCompleted(TodoDispatchRecord(
+                    todoKey: recordKey,
+                    dispatchId: dispatchId,
+                    project: project,
+                    todoText: displayText,
+                    agent: "codex",
+                    sessionId: finalSessionId,
+                    cwd: target.cwd,
+                    transcriptPath: finalTranscript,
+                    logPath: logFileURL.path,
+                    status: .needsAttention,
+                    summary: Self.unconfirmedCodexSummary,
+                    dispatchedAt: startedAt,
+                    updatedAt: Int64(Date().timeIntervalSince1970),
+                    lastTranscriptMtime: ConversationTracker.fileMtime(finalTranscript),
+                    pid: 0, executionStarted: !startedTurnId.isEmpty
+                ).recordingFailure(.pendingConfirmation))
+                return true
+            }
             let errText = [completedTurn?.errorMessage ?? "", topLevelError]
                 .first(where: { !$0.isEmpty }) ?? ""
             let summaryText: String
-            if stopUnconfirmed {
-                summaryText = "Codex exited without confirming the interruption"
-            } else if !latestAssistant.isEmpty {
+            if !latestAssistant.isEmpty {
                 summaryText = String(latestAssistant.replacingOccurrences(of: "\n", with: " ").prefix(240))
             } else if !errText.isEmpty {
                 summaryText = String(errText.prefix(240))
@@ -2852,14 +3099,15 @@ public final class TodoDispatchRunner: @unchecked Sendable {
                 updatedAt: doneTime,
                 lastTranscriptMtime: ConversationTracker.fileMtime(finalTranscript),
                 pid: 0
-            ))
+            ).recordingOutcome(executionStarted: true))
             return true
         } catch {
-            if isCancelled(recordKey: recordKey, dispatchId: dispatchId) {
-                finishStopped()
-                return true
-            }
-            finishWithFailure("Codex app-server write failed: \(error.localizedDescription)")
+            finishWithFailure(
+                "Codex app-server write failed: \(error.localizedDescription)",
+                code: turnMayHaveBeenSubmitted ? .pendingConfirmation : .runtimeUnavailable,
+                executionStarted: !startedTurnId.isEmpty,
+                sessionId: submittedSessionId, transcriptPath: submittedTranscript
+            )
             return true
         }
     }
@@ -2885,9 +3133,9 @@ public final class TodoDispatchRunner: @unchecked Sendable {
 
         let stopFile = Self.bridgeStopPath(bridgeDir: bridgeDir, dispatchId: dispatchId)
         let stopSent = OSAllocatedUnfairLock(initialState: Optional<String>.none)
-        updateRunCancel(recordKey: recordKey, dispatchId: dispatchId) {
+        updateRunCancel(recordKey: recordKey, dispatchId: dispatchId) { requestedId in
             let token = Self.requestAntigravityBridgeStop(
-                dispatchId: dispatchId, bridgeDir: bridgeDir, expectedOwner: bridgeOwner
+                dispatchId: dispatchId, bridgeDir: bridgeDir, expectedOwner: bridgeOwner, requestId: requestedId
             )
             stopSent.withLock { $0 = token ?? "" }
         }
@@ -2929,7 +3177,7 @@ public final class TodoDispatchRunner: @unchecked Sendable {
                 agent: "antigravity", sessionId: "", cwd: target.cwd, status: .failed,
                 summary: "Could not submit the request to Antigravity Desktop",
                 dispatchedAt: startedAt, updatedAt: startedAt
-            ))
+            ).recordingFailure(.rejected))
             return
         }
 
@@ -2938,7 +3186,7 @@ public final class TodoDispatchRunner: @unchecked Sendable {
         let acceptDeadline = Date().addingTimeInterval(35)
         while Date() < acceptDeadline {
             if let res = readOwnedResult(),
-               (!res.conversationId.isEmpty || res.status == "failed" || res.status == "stopped") {
+               (!res.conversationId.isEmpty || res.terminalFailure != nil || res.status == "stopped") {
                 initialResult = res
                 break
             }
@@ -2973,6 +3221,7 @@ public final class TodoDispatchRunner: @unchecked Sendable {
             lastTranscriptMtime: ConversationTracker.fileMtime(transcriptPath),
             pid: 0
         )
+        startedRec.executionStarted = initialResult?.status == "running" || initialResult?.status == "completed"
         onStarted(startedRec)
 
         var finalResult = initialResult
@@ -2982,7 +3231,9 @@ public final class TodoDispatchRunner: @unchecked Sendable {
             if let status = finalResult?.status, !["starting", "running"].contains(status) { break }
             if !bridgeStillOwnsRun() { break }
 
-            if let latest = finalResult, !latest.conversationId.isEmpty, latest.conversationId != startedRec.sessionId {
+            if let latest = finalResult, !latest.conversationId.isEmpty,
+               latest.conversationId != startedRec.sessionId || (latest.status == "running" && !startedRec.executionStarted) {
+                startedRec.executionStarted = latest.status == "running" || startedRec.executionStarted
                 startedRec.sessionId = latest.conversationId
                 startedRec.transcriptPath = homeDir
                     .appendingPathComponent(".gemini/antigravity/brain/\(latest.conversationId)/.system_generated/logs/transcript.jsonl").path
@@ -2994,8 +3245,10 @@ public final class TodoDispatchRunner: @unchecked Sendable {
                     clearCancelRequest(recordKey: recordKey, dispatchId: dispatchId)
                     startedRec.summary = finalResult?.error.isEmpty == false && rejected
                         ? finalResult!.error : "The Antigravity bridge could not accept the stop request"
+                    startedRec.stopRequestId = token
                     onStarted(startedRec)
                     startedRec.summary = ""
+                    startedRec.stopRequestId = ""
                     stopSent.withLock { if $0 == token { $0 = nil } }
                 }
             }
@@ -3004,8 +3257,12 @@ public final class TodoDispatchRunner: @unchecked Sendable {
 
         // A terminal receipt can be committed just before a replacement bridge updates its heartbeat.
         if let latest = readOwnedResult() { finalResult = latest }
-        if (try? FileManager.default.removeItem(at: reqFinal)) != nil, finalResult == nil {
-            finalResult = BridgeResult(status: "failed", conversationId: "", error: "Antigravity Desktop did not claim this request")
+        let didNotClaim = (try? FileManager.default.removeItem(at: reqFinal)) != nil && finalResult == nil
+        if didNotClaim {
+            finalResult = BridgeResult(
+                status: "failed", conversationId: "", error: "Antigravity Desktop did not claim this request",
+                failureCode: .rejected
+            )
         }
         try? FileManager.default.removeItem(at: stopFile)
         let finalConvId = finalResult?.conversationId.isEmpty == false ? finalResult!.conversationId : startedRec.sessionId
@@ -3061,7 +3318,7 @@ public final class TodoDispatchRunner: @unchecked Sendable {
         try? Data(logLines.utf8).write(to: logFileURL, options: .atomic)
 
         let doneTime = Int64(Date().timeIntervalSince1970)
-        onCompleted(TodoDispatchRecord(
+        let record = TodoDispatchRecord(
             todoKey: recordKey,
             dispatchId: dispatchId,
             project: project,
@@ -3076,8 +3333,15 @@ public final class TodoDispatchRunner: @unchecked Sendable {
             dispatchedAt: startedAt,
             updatedAt: doneTime,
             lastTranscriptMtime: ConversationTracker.fileMtime(finalTranscript),
-            pid: 0
-        ))
+            pid: 0, executionStarted: startedRec.executionStarted || finalResult?.executionStarted == true
+        )
+        if let failure = finalResult?.terminalFailure {
+            onCompleted(record.recordingFailure(failure))
+        } else if summaryText == Self.unconfirmedAntigravitySummary || summaryText == Self.missingAntigravityReplySummary {
+            onCompleted(record.recordingFailure(.pendingConfirmation))
+        } else {
+            onCompleted(record.recordingOutcome(executionStarted: true))
+        }
     }
 
     private func runProcess(
@@ -3087,7 +3351,7 @@ public final class TodoDispatchRunner: @unchecked Sendable {
         env: [String: String],
         logFileURL: URL,
         onLaunched: (Int32, Process?) -> Void
-    ) -> (Int32, Data) {
+    ) -> (Int32, Data, interrupted: Bool) {
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: executable)
         proc.arguments = arguments
@@ -3101,17 +3365,33 @@ public final class TodoDispatchRunner: @unchecked Sendable {
 
         do {
             try proc.run()
-            onLaunched(proc.processIdentifier, proc)
-            let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            let pid = proc.processIdentifier
+            let ownedGroup = getpgid(pid) == pid ? pid : nil
+            onLaunched(pid, proc)
+            var data = Data()
+            var drainUntil: ContinuousClock.Instant?
+            var outputWasCutOff = false
+            while true {
+                let chunk = Self.readProcessPipe(pipe.fileHandleForReading, process: proc, drainUntil: &drainUntil)
+                if chunk.data.isEmpty {
+                    outputWasCutOff = chunk.truncated
+                    break
+                }
+                data.append(chunk.data)
+            }
             proc.waitUntilExit()
+            let interrupted = proc.terminationReason == .uncaughtSignal || outputWasCutOff
+            if interrupted, let ownedGroup {
+                _ = Self.terminateProcessTreeAndWait(pid, ownedGroup: ownedGroup, rootRunning: false)
+            }
             try? data.write(to: logFileURL, options: .atomic)
-            return (proc.terminationStatus, data)
+            return (proc.terminationStatus, data, interrupted)
         } catch {
             let msg = "Launch failed: \(error.localizedDescription)\n"
             let data = Data(msg.utf8)
             try? data.write(to: logFileURL, options: .atomic)
             onLaunched(0, nil)
-            return (-1, data)
+            return (-1, data, false)
         }
     }
 

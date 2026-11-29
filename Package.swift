@@ -19,11 +19,14 @@ let package = Package(
         ),
         .executableTarget(
             name: "TodoNotch",
-            dependencies: ["TodoNotchCore"]
+            dependencies: ["TodoNotchCore"],
+            resources: [
+                .copy("Resources/RobotGIFs")
+            ]
         ),
         .testTarget(
             name: "TodoNotchTests",
-            dependencies: ["TodoNotchCore"]
+            dependencies: ["TodoNotchCore", "TodoNotch"]
         )
     ]
 )

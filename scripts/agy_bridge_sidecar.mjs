@@ -87,7 +87,7 @@ async function callAgentService(service, method, payload) {
   const lsAddr = (process.env.ANTIGRAVITY_LS_ADDRESS || "").trim();
   const csrf = (process.env.ANTIGRAVITY_CSRF_TOKEN || "").trim();
   if (!lsAddr || !csrf) {
-    throw new Error("ANTIGRAVITY_LS_ADDRESS or ANTIGRAVITY_CSRF_TOKEN missing");
+    throw Object.assign(new Error("Antigravity language server connection is unavailable"), { notSubmitted: true });
   }
   const url = `http://${lsAddr}/${service}/${method}`;
   const resp = await fetch(url, {
@@ -102,7 +102,7 @@ async function callAgentService(service, method, payload) {
   });
   const text = await resp.text();
   if (!resp.ok) {
-    throw new Error(`${method} HTTP ${resp.status}: ${text.slice(0, 400)}`);
+    throw Object.assign(new Error(`${method} HTTP ${resp.status}: ${text.slice(0, 400)}`), { httpStatus: resp.status });
   }
   return text.trim() ? JSON.parse(text) : {};
 }
@@ -468,7 +468,9 @@ async function monitorConversation(dispatchId, convId, prevTranscriptSize, promp
   }
 
   writeResult(dispatchId, {
-    status: "failed",
+    status: "unconfirmed",
+    failure_code: "pending_confirmation",
+    execution_started: true,
     conversation_id: convId,
     project_id: "",
     run_state: "TIMEOUT",
@@ -509,13 +511,16 @@ async function handleRequest(reqData) {
   if (owner && owner !== BRIDGE_INSTANCE) {
     if (!fs.existsSync(path.join(RESULTS_DIR, `${dispatchId}.json`))) {
       writeResult(dispatchId, {
-        status: "failed", bridge_instance: owner, error: "Antigravity bridge restarted before claiming this request"
+        status: "failed", bridge_instance: owner, failure_code: "rejected",
+        execution_started: false, error: "Antigravity bridge restarted before claiming this request"
       });
     }
     return;
   }
 
   let heldConversation = "";
+  let mayHaveSubmitted = false;
+  let executionStarted = false;
   try {
     const stopBeforeStart = () => {
       const stopRequestId = pendingStop(dispatchId);
@@ -534,7 +539,10 @@ async function handleRequest(reqData) {
     const prompt = String(reqData.prompt || "").trim();
     const sidecarId = String(reqData.sidecar_id || "").trim();
 
-    if (!prompt) throw new Error("Empty prompt in bridge request");
+    if (!prompt) {
+      writeResult(dispatchId, { status: "failed", failure_code: "config_invalid", execution_started: false });
+      return;
+    }
 
     const existingConv = mode === "resume" && sessionId ? await getConversationSafe(sessionId) : null;
     const existingMeta =
@@ -553,7 +561,9 @@ async function handleRequest(reqData) {
       const projId = String(existingConv?.metadata?.projectId || existingMeta?.projectId || "");
       const prevSize = transcriptSize(sessionId);
 
+      mayHaveSubmitted = true;
       await execAgentApi(["send-message", sessionId, prompt], { projectId: projId });
+      executionStarted = true;
 
       writeResult(dispatchId, {
         status: "running",
@@ -575,10 +585,12 @@ async function handleRequest(reqData) {
       const payload = { prompt: [{ text: prompt }] };
       if (title) payload.title = title;
       if (projId) payload.projectId = projId;
+      mayHaveSubmitted = true;
       const created = await callConvService("CreateConversation", payload);
       createdInfo = extractCreatedConversation(created);
-    } catch {
-      // Fallback to official `agentapi new-conversation` (supported under sidecar scoped token).
+    } catch (err) {
+      // Only an explicit refusal makes it safe to submit through another API.
+      if (!err?.notSubmitted && ![401, 403, 404, 405, 501].includes(err?.httpStatus)) throw err;
       const args = ["new-conversation", "--model=flash"];
       if (title) args.push(`--title=${title}`);
       args.push(prompt);
@@ -590,6 +602,7 @@ async function handleRequest(reqData) {
       throw new Error("Could not extract conversation_id after creating Antigravity conversation");
     }
 
+    executionStarted = true;
     busyConversations.add(createdInfo.id);
     const finalProj = createdInfo.projectId || projId;
     writeResult(dispatchId, {
@@ -605,10 +618,11 @@ async function handleRequest(reqData) {
     if (heldConversation) busyConversations.delete(heldConversation);
     clearStop(dispatchId);
     writeResult(dispatchId, {
-      status: "failed",
-      conversation_id: String(reqData.session_id || ""),
+      status: mayHaveSubmitted ? "unconfirmed" : "failed",
+      failure_code: mayHaveSubmitted ? "pending_confirmation" : "rejected",
+      execution_started: executionStarted,
+      conversation_id: heldConversation,
       project_id: "",
-      run_state: "ERROR",
       error: String(err?.message || err)
     });
   }

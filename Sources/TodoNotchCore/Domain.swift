@@ -1,4 +1,6 @@
 import Foundation
+import CryptoKit
+import Darwin
 
 // MARK: - Core Enums & Entities
 
@@ -30,22 +32,85 @@ public enum RunStatus: String, Codable, Sendable {
 
 public enum RobotMood: String, Equatable, Sendable {
     case idle
+    case lightWorkload
+    case heavyWorkload
     case running
     case success
     case attention
     case error
-    case overdue
+    case missed
+
+    public var expressions: [RobotExpression] {
+        switch self {
+        case .missed: [.crying, .sweatDrop]
+        case .error: [.angryError, .dizzy]
+        case .attention: [.surprised, .sweatDrop]
+        case .running: [.focusScan, .thinking]
+        case .success: [.happySmile]
+        case .heavyWorkload: [.thinking, .curious, .focusScan]
+        case .lightWorkload: [.curious, .wink, .catFace]
+        case .idle: [.happySmile, .catFace, .starry]
+        }
+    }
+
+    public var accentRGB: UInt32 {
+        switch self {
+        case .missed: 0xFB7185
+        case .error: 0xFF6668
+        case .attention: 0xFBBF24
+        case .running: 0x38BDF8
+        case .success: 0x4ADE80
+        case .heavyWorkload: 0xA5B4FC
+        case .lightWorkload: 0x93C5FD
+        case .idle: 0xC7E6F9
+        }
+    }
+}
+
+public enum RobotExpression: Equatable, Sendable {
+    case crying, sweatDrop, angryError, dizzy, surprised, focusScan
+    case thinking, happySmile, curious, wink, catFace, starry
 }
 
 public struct RobotPresentation: Equatable, Sendable {
     public let mood: RobotMood
     public let showMutedBadge: Bool
     public let animateIdle: Bool
+    public fileprivate(set) var expressionIndex = 0
+    public var expression: RobotExpression { mood.expressions[expressionIndex] }
 
     public init(mood: RobotMood, showMutedBadge: Bool, animateIdle: Bool) {
         self.mood = mood
         self.showMutedBadge = showMutedBadge
         self.animateIdle = animateIdle
+    }
+}
+
+public struct RobotExpressionCycle {
+    private static let interval: TimeInterval = 12
+    private var mood: RobotMood?
+    private var startedAt: TimeInterval?
+
+    public init() {}
+
+    /// Retains the phase across data refreshes and uses monotonic time across window changes.
+    public mutating func update(_ state: RobotPresentation, uptime: TimeInterval)
+        -> (presentation: RobotPresentation, nextChangeAt: TimeInterval?) {
+        var presentation = state
+        presentation.expressionIndex = 0
+        if mood != state.mood { startedAt = nil }
+        mood = state.mood
+        let count = state.mood.expressions.count
+        guard state.animateIdle, count > 1 else {
+            startedAt = nil
+            return (presentation, nil)
+        }
+
+        let start = startedAt ?? uptime
+        startedAt = start
+        let step = Int(max(0, uptime - start) / Self.interval)
+        presentation.expressionIndex = step % count
+        return (presentation, start + Double(step + 1) * Self.interval)
     }
 }
 
@@ -108,6 +173,14 @@ public struct RunEvent: Identifiable, Equatable, Sendable {
     public var pushError: String
     public let occurredAt: Int64
     public let createdAt: Int64
+    /// Whitelist failure code. Nil on older rows and on runs that did not fail.
+    public var failureCode: String?
+    /// Sanitized one-line reason, at most 240 characters. Nil when the row has no recorded reason.
+    public var failureDetail: String?
+    /// Child dispatch id claimed by this failed parent. Nil until a retry is accepted.
+    public var retryDispatchId: String?
+    /// Parent event id when this row is a retry round.
+    public var retryOfEventId: String?
 
     public init(
         eventId: String,
@@ -122,7 +195,11 @@ public struct RunEvent: Identifiable, Equatable, Sendable {
         pushStatus: String = "skipped",
         pushError: String = "",
         occurredAt: Int64 = Int64(Date().timeIntervalSince1970),
-        createdAt: Int64 = Int64(Date().timeIntervalSince1970)
+        createdAt: Int64 = Int64(Date().timeIntervalSince1970),
+        failureCode: String? = nil,
+        failureDetail: String? = nil,
+        retryDispatchId: String? = nil,
+        retryOfEventId: String? = nil
     ) {
         self.eventId = eventId
         self.taskKey = taskKey
@@ -137,6 +214,10 @@ public struct RunEvent: Identifiable, Equatable, Sendable {
         self.pushError = pushError
         self.occurredAt = occurredAt
         self.createdAt = createdAt
+        self.failureCode = failureCode
+        self.failureDetail = failureDetail
+        self.retryDispatchId = retryDispatchId
+        self.retryOfEventId = retryOfEventId
     }
 }
 
@@ -152,6 +233,7 @@ public struct TodoSourceRef: Equatable, Hashable, Sendable {
 
 public enum TodoDispatchStatus: String, Codable, Equatable, Sendable {
     case running
+    case stopping
     case completed
     case needsAttention = "needs_attention"
     case failed
@@ -175,6 +257,15 @@ public struct TodoDispatchRecord: Identifiable, Equatable, Sendable {
     public var updatedAt: Int64
     public var lastTranscriptMtime: Int64
     public var pid: Int32
+    /// Failed event this round is retrying. Empty for a first run.
+    public var parentEventId: String
+    public var failureCode: String
+    public var failureDetail: String
+    public var executionStarted: Bool
+    /// End of the native transcript when this run asked the user for input.
+    public var waitingReplyOffset: Int64?
+    public var todoIdentity: String
+    public var stopRequestId: String
 
     public init(
         todoKey: String,
@@ -191,7 +282,14 @@ public struct TodoDispatchRecord: Identifiable, Equatable, Sendable {
         dispatchedAt: Int64,
         updatedAt: Int64,
         lastTranscriptMtime: Int64 = 0,
-        pid: Int32 = 0
+        pid: Int32 = 0,
+        parentEventId: String = "",
+        failureCode: String = "",
+        failureDetail: String = "",
+        executionStarted: Bool = false,
+        waitingReplyOffset: Int64? = nil,
+        todoIdentity: String = "",
+        stopRequestId: String = ""
     ) {
         self.todoKey = todoKey
         self.dispatchId = dispatchId
@@ -208,6 +306,13 @@ public struct TodoDispatchRecord: Identifiable, Equatable, Sendable {
         self.updatedAt = updatedAt
         self.lastTranscriptMtime = lastTranscriptMtime
         self.pid = pid
+        self.parentEventId = parentEventId
+        self.failureCode = failureCode
+        self.failureDetail = failureDetail
+        self.executionStarted = executionStarted
+        self.waitingReplyOffset = waitingReplyOffset
+        self.todoIdentity = todoIdentity
+        self.stopRequestId = stopRequestId
     }
 }
 
@@ -322,14 +427,12 @@ public struct AppConfig: Equatable, Sendable {
 // MARK: - Domain State Machines & Policies
 
 public enum RobotStateMachine {
-    /// Strict priority: overdue(cry) > error > attention > running > success(5s) > idle.
-    /// DND preserves highest-priority color and overlays a muted badge.
+    /// Real run events take priority over the current personal and project workload.
     public static func compute(
         unreadErrors: Int,
         unreadMissed: Int,
         unreadAttention: Int,
-        openPersonalTodos: Int,
-        overdueTodos: Int = 0,
+        openTodos: Int,
         runningTasks: Int,
         recentSuccessUntil: Date?,
         isDND: Bool,
@@ -337,16 +440,20 @@ public enum RobotStateMachine {
         now: Date = Date()
     ) -> RobotPresentation {
         let mood: RobotMood
-        if unreadMissed > 0 || overdueTodos > 0 {
-            mood = .overdue
+        if unreadMissed > 0 {
+            mood = .missed
         } else if unreadErrors > 0 {
             mood = .error
-        } else if unreadAttention > 0 || openPersonalTodos > 0 {
+        } else if unreadAttention > 0 {
             mood = .attention
         } else if runningTasks > 0 {
             mood = .running
         } else if let until = recentSuccessUntil, now < until {
             mood = .success
+        } else if openTodos >= 6 {
+            mood = .heavyWorkload
+        } else if openTodos > 0 {
+            mood = .lightWorkload
         } else {
             mood = .idle
         }
@@ -455,13 +562,17 @@ public enum NotificationPolicy {
 }
 
 public enum TodoMarkdownParser {
-    public static func parse(_ content: String) -> (items: [TodoItem], updatedLabel: String) {
+    private static let sourceSeparator = #"\s*[—\-]+\s*来源[：:]\s*"#
+    private static let sourceGroup = #"(antigravity|codex|claude|cursor|pi|opencode|grok|qoder)\s*\(([^)]+)\)"#
+    public static let projectHeading = "## 进行中 / 未收尾项目任务"
+
+    public static func parse(_ content: String, includeArchived: Bool = false) -> (items: [TodoItem], updatedLabel: String) {
         var parsed: [TodoItem] = []
         var section = "personal"
         var updated = ""
         let lines = content.components(separatedBy: "\n")
         for (idx, raw) in lines.enumerated() {
-            let line = raw.trimmingCharacters(in: .whitespaces)
+            let line = raw.trimmingCharacters(in: .whitespacesAndNewlines)
             if line.hasPrefix("updated_at:") {
                 updated = line.replacingOccurrences(of: "updated_at:", with: "")
                     .trimmingCharacters(in: .whitespaces)
@@ -469,18 +580,21 @@ public enum TodoMarkdownParser {
                     .prefix(16)
                     .description
             } else if line.hasPrefix("## ") {
-                if line.contains("亲自处理") {
+                if line.contains("亲自处理") || line.contains("待处理") {
                     section = "personal"
                 } else if line.contains("进行中") || line.contains("未收尾") {
                     section = "project"
                 } else if line.contains("消项") || line.contains("完成") {
                     section = "done"
                 }
-            } else if section != "done" && (line.hasPrefix("- [ ] ") || line.hasPrefix("- [x] ") || line.hasPrefix("- [X] ")) {
+            } else if (section != "done" || includeArchived)
+                        && (line.hasPrefix("- [ ] ") || line.hasPrefix("- [x] ") || line.hasPrefix("- [X] ")
+                            || (section == "done" && (line.hasPrefix("- [") || line.hasPrefix("- **[")))) {
                 let done = !line.hasPrefix("- [ ] ")
-                let body = String(line.dropFirst(6)).trimmingCharacters(in: .whitespaces)
+                let body = String(line.dropFirst(line.hasPrefix("- [x] ") || line.hasPrefix("- [X] ")
+                    || line.hasPrefix("- [ ] ") ? 6 : 2)).trimmingCharacters(in: .whitespaces)
                 let (proj, cleanText) = splitProject(body)
-                let sources = parseSources(from: cleanText)
+                let sources = sourceSuffix(in: cleanText).map { parseSources(from: String(cleanText[$0.upperBound...])) } ?? []
                 let todoKey = makeTodoKey(project: proj, text: cleanText)
                 parsed.append(TodoItem(id: idx, section: section, project: proj, text: cleanText, done: done, sources: sources, todoKey: todoKey))
             }
@@ -489,17 +603,26 @@ public enum TodoMarkdownParser {
     }
 
     public static func stripSourceSuffix(_ text: String) -> String {
-        let range = NSRange(text.startIndex..<text.endIndex, in: text)
-        guard let regex = try? NSRegularExpression(pattern: #"\s*[—\-]+\s*来源[：:].*$"#) else {
-            return text.trimmingCharacters(in: .whitespacesAndNewlines)
-        }
-        return regex.stringByReplacingMatches(in: text, options: [], range: range, withTemplate: "")
+        String(text[..<(sourceSuffix(in: text)?.lowerBound ?? text.endIndex)])
             .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    static func sourceSuffix(in text: String) -> Range<String.Index>? {
+        text.range(of: sourceSeparator, options: .regularExpression)
+    }
+
+    public static func stripManagedProgressNote(_ text: String) -> String {
+        text.replacingOccurrences(of: #"\s*〔进展：[^〔〕\r\n]+〕(?=\s*(?:[—\-]+\s*来源[：:]|$))"#,
+                                  with: "", options: .regularExpression)
+    }
+
+    public static func todoMainText(_ text: String) -> String {
+        stripManagedProgressNote(stripSourceSuffix(text))
     }
 
     public static func makeTodoKey(project: String, text: String) -> String {
         let normProj = project.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let stripped = stripSourceSuffix(text)
+        let stripped = todoMainText(text)
             .components(separatedBy: .whitespacesAndNewlines)
             .filter { !$0.isEmpty }
             .joined(separator: " ")
@@ -515,7 +638,7 @@ public enum TodoMarkdownParser {
 
     public static func parseSources(from text: String) -> [TodoSourceRef] {
         guard let regex = try? NSRegularExpression(
-            pattern: #"(antigravity|codex|claude|cursor|pi|opencode|grok|qoder)\s*\(([^)]+)\)"#,
+            pattern: sourceGroup,
             options: [.caseInsensitive]
         ) else {
             return []
@@ -558,17 +681,75 @@ public enum TodoMarkdownParser {
 
     public static func toggleLine(in content: String, lineIndex: Int) -> String? {
         var lines = content.components(separatedBy: "\n")
-        guard lineIndex >= 0 && lineIndex < lines.count else { return nil }
-        if lines[lineIndex].contains("- [ ] ") {
-            lines[lineIndex] = lines[lineIndex].replacingOccurrences(of: "- [ ] ", with: "- [x] ")
-        } else if lines[lineIndex].contains("- [x] ") {
-            lines[lineIndex] = lines[lineIndex].replacingOccurrences(of: "- [x] ", with: "- [ ] ")
-        } else if lines[lineIndex].contains("- [X] ") {
-            lines[lineIndex] = lines[lineIndex].replacingOccurrences(of: "- [X] ", with: "- [ ] ")
-        } else {
-            return nil
-        }
+        guard lines.indices.contains(lineIndex),
+              let checkbox = lines[lineIndex].range(of: #"^[ \t]*- \[[ xX]\] "#, options: .regularExpression)
+        else { return nil }
+        let marker = lines[lineIndex].index(checkbox.upperBound, offsetBy: -3)
+        let checked = lines[lineIndex][marker] != " "
+        lines[lineIndex].replaceSubrange(marker...marker, with: checked ? " " : "x")
         return lines.joined(separator: "\n")
+    }
+
+    /// Keep the original Markdown before the managed note and retain other session references.
+    static func applyingProgress(to raw: String, note: String, latest: TodoEvidenceSession?) -> String? {
+        let lineEnding = raw.hasSuffix("\r") ? "\r" : ""
+        let line = lineEnding.isEmpty ? raw : String(raw.dropLast())
+        guard let separator = sourceSuffix(in: line) else { return nil }
+        let head = stripManagedProgressNote(String(line[..<separator.lowerBound]))
+        var sources = String(line[separator.upperBound...])
+        if let latest, let sourceLabel = latest.sourceLabel {
+            let pattern = #"(?:\x60?\d{4}-\d{2}-\d{2}\s+)?("# + sourceGroup + #")\x60?"#
+            let regex = try! NSRegularExpression(pattern: pattern, options: [.caseInsensitive])
+            let matches = regex.matches(in: sources, range: NSRange(sources.startIndex..., in: sources))
+            for match in matches.reversed() {
+                guard let range = Range(match.range, in: sources),
+                      let ids = Range(match.range(at: 3), in: sources),
+                      let agentRange = Range(match.range(at: 2), in: sources)
+                else { continue }
+                let tokens = sources[ids].split(whereSeparator: { "/,、 \t".contains($0) }).map(String.init)
+                let agent = String(sources[agentRange]).lowercased()
+                let keep = tokens.filter { token in
+                    let prefix = token.trimmingCharacters(in: CharacterSet(charactersIn: "\u{60}\"'"))
+                    return prefix.count < 4 || !latest.matches(TodoSourceRef(agent: agent, sessionPrefix: prefix))
+                }
+                if keep.count == tokens.count { continue }
+                if keep.isEmpty {
+                    sources.removeSubrange(range)
+                } else {
+                    sources.replaceSubrange(ids, with: keep.joined(separator: " / "))
+                }
+            }
+            sources = sources.replacingOccurrences(of: #"(?:[、,]\s*){2,}"#, with: "、", options: .regularExpression)
+                .trimmingCharacters(in: CharacterSet(charactersIn: "、, \t"))
+            if !sources.isEmpty { sources += "、" }
+            sources += sourceLabel
+        }
+        return "\(head) 〔进展：\(note)〕\(line[separator])\(sources)\(lineEnding)"
+    }
+
+    public static func retryIdentity(_ item: TodoItem) -> String {
+        let fields = [item.section, item.project, item.text] + item.sources.flatMap { [$0.agent, $0.sessionPrefix] }
+        let data = Data(fields.map { "\($0.utf8.count):\($0)" }.joined().utf8)
+        return SHA256.hash(data: data).description
+    }
+
+    public static func isOriginalTodo(_ item: TodoItem, dispatch: TodoDispatchRecord?) -> Bool {
+        guard let dispatch, dispatch.todoKey == item.todoKey else { return false }
+        if !dispatch.todoIdentity.isEmpty { return dispatch.todoIdentity == retryIdentity(item) }
+        guard stripSourceSuffix(item.text) == dispatch.todoText else { return false }
+        guard let source = item.sources.last else { return true }
+        return dispatch.agent == source.agent && dispatch.sessionId.hasPrefix(source.sessionPrefix)
+    }
+
+    public static func currentOpenTodo(in content: String, todoKey: String, selection: TodoItem? = nil) -> TodoItem? {
+        let matches = parse(content).items.filter { !$0.done && $0.todoKey == todoKey }
+        if matches.count == 1 {
+            if let selection, selection.text != matches[0].text || selection.sources != matches[0].sources { return nil }
+            return matches[0]
+        }
+        guard let selection else { return nil }
+        let exact = matches.filter { $0.text == selection.text && $0.sources == selection.sources && $0.section == selection.section }
+        return exact.count == 1 ? exact[0] : nil
     }
 
     public static func toggleTodo(in content: String, todoKey: String, preferredLineIndex: Int? = nil) -> String? {
@@ -580,6 +761,60 @@ public enum TodoMarkdownParser {
             return toggleLine(in: content, lineIndex: matches[0].id)
         }
         return nil
+    }
+}
+
+public enum TodoMarkdownFile {
+    /// Python's daily writer uses this same lock path. Keep reads and confirmation under the lock.
+    public static func withExclusiveLock<T>(path: String, _ operation: (URL) throws -> T) throws -> T {
+        guard !path.isEmpty else { throw CocoaError(.fileNoSuchFile) }
+        let target = URL(fileURLWithPath: path).resolvingSymlinksInPath()
+        let fd = Darwin.open(target.path + ".lock", O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { throw CocoaError(.fileWriteUnknown) }
+        defer { Darwin.close(fd) }
+        while flock(fd, LOCK_EX) != 0 {
+            if errno != EINTR { throw CocoaError(.fileWriteUnknown) }
+        }
+        defer { flock(fd, LOCK_UN) }
+        return try operation(target)
+    }
+
+    public static func writeAndConfirm(_ updated: String, replacing original: String, at target: URL) throws {
+        guard try Data(contentsOf: target) == Data(original.utf8) else { throw CocoaError(.fileWriteUnknown) }
+        if Data(updated.utf8) != Data(original.utf8) {
+            try updated.write(to: target, atomically: true, encoding: .utf8)
+        }
+        guard try Data(contentsOf: target) == Data(updated.utf8) else { throw CocoaError(.fileWriteUnknown) }
+    }
+
+    /// Preserve unrelated edits and withdraw changes to rows that start running during the write.
+    public static func update<T>(
+        path: String, runningKeys: () throws -> Set<String>,
+        merge: (String, Set<String>) -> (String, T)
+    ) throws -> T {
+        try withExclusiveLock(path: path) { target in
+            let original = try String(contentsOf: target, encoding: .utf8)
+            var blocked = try runningKeys()
+            var (updated, result) = merge(original, blocked)
+            let beforeWrite = try runningKeys()
+            if !beforeWrite.isSubset(of: blocked) {
+                blocked.formUnion(beforeWrite)
+                (updated, result) = merge(original, blocked)
+            }
+            try writeAndConfirm(updated, replacing: original, at: target)
+            do {
+                let afterWrite = try runningKeys()
+                if !afterWrite.isSubset(of: blocked) {
+                    let (safe, confirmed) = merge(original, blocked.union(afterWrite))
+                    try writeAndConfirm(safe, replacing: updated, at: target)
+                    return confirmed
+                }
+                return result
+            } catch {
+                try? writeAndConfirm(original, replacing: updated, at: target)
+                throw error
+            }
+        }
     }
 }
 

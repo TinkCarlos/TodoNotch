@@ -14,6 +14,10 @@
 | `20261126-search-replace` | 2026-11-26 14:00 +08:00 | Antigravity 搜索框以辅助功能接口替换整个查询值 | API-LOCAL-DISPATCH | 干净版复验出现查询拼接 | `e923f63` 加本次修复，macOS arm64 | 14:31 真实记录连续三次打开指定详情 |
 | `20261126-desktop-navigation-feedback` | 2026-11-26 21:35 +08:00 | 按来源返回可区分的桌面导航终态，Antigravity 增加中英文空结果和多候选保护 | API-LOCAL-DISPATCH | AC-DESKTOP-02 回归整改 | macOS arm64 本地源码 | 编译与定向单测通过，桌面待验 |
 | `20261127-scan-codex-commentary` | 2026-11-27 13:47 +08:00 | 核对扫描命令及导出字段，修正 Codex 日志补读的答复识别 | F-BASE-01；事件投递和外部接口契约无变化 | 本地真实入口故障复查 | `59546bc` 加本地修复，macOS arm64 | 同一命令、同一真实日志前后读回通过 |
+| `20261127-failure-retry` | 2026-11-27 16:46 +08:00 | 同一事件重试、调度快照复核和结构化失败回执 | API-LOCAL-DISPATCH、API-LOCAL-01、API-PUSH-02 | TASK-TODONOTCH-RETRY-DEV | `cf39e17` 加本轮本地差异，macOS arm64 | 隔离构建与 41 项定向测试通过，桌面与真实送达待验 |
+| `20261127-blue-violet-ui` | 2026-11-27 18:08 +08:00 | 测试推送先通过设置校验、凭据检查和配置写入 | API-PUSH-02 | TodoNotch-UI-Impl · 蓝紫方案 | 本地源码，macOS arm64 | 隔离发送替身验证通过，真实外推待授权 |
+| `20261127-recovery` | 2026-11-27 18:43 +08:00 | 推送统一读取已提交设置，当前属主的同轮运行回执解除待确认 | API-PUSH-02、API-LOCAL-DISPATCH | TodoNotch-UI-Impl R9/R10 | 本地 macOS arm64 | 隔离子进程中断、桥接心跳恢复和三种推送入口通过 |
+| 20261129-todo-cross-session | 2026-11-29 16:18 +08:00 | 盘中采证、核验 JSON 和受锁提交入口 | F-BASE-01 / F-BASE-02 | 用户确认三项 A 规则 | macOS arm64，本地工作区 | 46 项 Swift 和 Python 自测通过，独立复查 PASS，签名安装与启动/手动轮询实测通过 |
 
 ---
 
@@ -43,7 +47,7 @@ TodoNotch 为**纯本地 macOS 原生桌面应用**，不暴露公网 HTTP 监�
   "occurred_at": "2026-11-24T09:00:08+08:00"
 }
 ```
-- **字段校验**：`status` 仅允许 `running | success | attention | error | missed`；`summary` 超 500 字符截断；`event_id` 幂等去重；非法 JSON 移入 `inbox/rejected/` 并写 `audit_logs`。
+- **字段校验**：`status` 仅允许 `running | success | attention | error | missed`；`summary` 超 500 字符截断；`event_id` 幂等去重且 `dispatch:` 前缀由本机派发保留；非法 JSON 移入 `inbox/rejected/` 并写 `audit_logs`。
 - **可观察结果**：处理成功后删除该 inbox 文件，按 `REQ-004` 规则更新 SQLite、机器人表情、触发 5s 轻提示或大浮窗及外部推送。
 
 ---
@@ -57,9 +61,12 @@ TodoNotch 为**纯本地 macOS 原生桌面应用**，不暴露公网 HTTP 监�
 - **发信触发条件**：默认仅当 `status IN ('error', 'missed')` 或 `task.notify_level == 'priority'` 且当前非勿扰状态时发送。
 
 ### `API-PUSH-02`：通用 Webhook 推送（`URLSession` HTTPS POST）
-- **协议与安全**：强制仅允许 `https://`（本地调试允许 `http://localhost` / `http://127.0.0.1`），**完整 Webhook URL（含内嵌 token/key）强制存 macOS Keychain**（`com.libo.TodoNotch` / `webhook_url`）。
+- **协议与安全**：强制仅允许 `https://`（本地调试允许 `http://localhost` / `http://127.0.0.1`）。完整 URL（含内嵌 token/key）存 macOS Keychain，服务为 `com.libo.TodoNotch`，账号由已提交设置选择。旧配置仍读取 `webhook_url`。
 - **超时与载荷**：单次请求超时 `10s`，单次 JSON 载荷上限 `16 KB`；支持 5 种内置模板（飞书 `msg_type: "text"`、企业微信 `msgtype: "markdown"`、钉钉 `msgtype: "markdown"`、Bark `title/body/group`、通用 JSON）并在设置页提供「发送测试消息」。
-- **代表性失败处理**：HTTP 非 2xx、DNS/网络不可达或超时 → 记录脱敏错误（仅保留状态码或错误类型，剥离 URL 路径与查询参数）至 `run_events.push_error` 与 `audit_logs`。
+- **设置页「测试推送」**：勿扰时间有误、缺少有效的 Webhook URL、Keychain 保存失败或 SQLite 配置写入失败都会在发送前显示错误。可编辑的校验错误同时定位对应字段。
+- **地址更新**：新地址写入单独的 Keychain 项。SQLite 同时提交配置和唯一凭据标识，提交前普通通知、重发、测试和设置预览继续使用旧地址。选中的凭据缺失时按缺地址处理。
+- **发送开关与类型**：三个发送入口一次读取已提交的启用状态、格式和凭据标识。设置已关闭时，未保存或保存失败的开启草稿无法发送。语言、专注和初始化只保存各自字段。
+- **代表性失败处理**：HTTP 非 2xx、DNS/网络不可达或超时 → 记录脱敏错误至 `run_events.push_error` 与 `audit_logs`。运行失败的通知正文用固定原因和下一步指引。「重发通知」只向原事件重送推送。
 
 ---
 
@@ -78,13 +85,27 @@ TodoNotch 为**纯本地 macOS 原生桌面应用**，不暴露公网 HTTP 监�
 
 `scan_todos.py` 补读 Codex 原始会话时，跳过 `response_item` 和旧式 `event_msg.agent_message` 中标明为 `commentary` 的助手进度消息。某轮还没有答复时，导出的 `tail_turns[].answer` 为空字符串。最终答复和没有 `phase` 字段的旧式答复沿用原有读取规则。
 
+### 每日待办盘中采证与写入
+
+- `python3 scan_todos.py --poll-json --vault <path> --since <unix_ts>` 按实际文件修改时间返回 `sessions`，覆盖跨日期目录。其中会话起始时间、项目归属和本机来源可用于判断新工作及关联进展。默认只读，显式 `--sync-lmemory` 只执行本机摘录导入。盘中入口不推进每日扫描的 `state.json`。
+- `python3 scan_todos.py --locked-write <target_md> --from-file <prepared_md> --expect-sha256 <readback_hash>` 在 `<target_md>.lock` 内原子替换。哈希取开始读清单时的文件字节，首次生成传 `missing`。退出码 3 表示文件已被更新，重新读取和合并后再提交。
+- 模型对既有待办返回 `results`，每项含 `todoKey`、`action`、`confidence` 和 `reason`，进行中进展可附单行 `progressNote` 及已提供的 `latestSource`。兼容旧布尔字段 `completed`。对发现候选返回 `newItems`，每项按 `candidateKey` 给出 `keep` 或高置信 `add`。新增条目使用采证确定的项目和本机可续跑会话。缺失或非法条目留待下一轮。
+
 ## 5. 手动执行和桌面定位（API-LOCAL-DISPATCH）
 
 - 「未完成」和「定时任务」的手动运行创建一个 `dispatch_id`。等候、停止、结果都使用同一标识。停止已完成的运行时，保留 Agent 已确认的终态。
-- Codex 使用 `app-server` 非临时会话。收到停止后等待真实 `turnId`，发出 `turn/interrupt`，按 `turn/completed` 的 `interrupted` 确认停止。超时可结束进程并报告回执缺失。回写使用实际 thread ID 和原生 rollout 路径。
+- Codex 使用 `app-server` 非临时会话。收到停止后等待真实 `turnId`，发出 `turn/interrupt`，按 `turn/completed` 的 `interrupted` 确认停止。提交后丢失回执或超时显示「待确认」，不会重新派发。回写使用实际 thread ID 和原生 rollout 路径。
 - Antigravity 桌面桥把开始请求写入 `bridge/requests/<dispatch_id>.json`，把停止请求写入 `bridge/stops/<dispatch_id>.json`（UUID 文件名、原子写入）。启动和停止都绑定接收请求的桥接实例。桥接调用原生会话停止接口，按 `bridge/results/<dispatch_id>.json` 回写状态、会话 ID、桥接实例及本次停止请求 ID。拒绝停止时保持运行状态并回传对应错误。桥接断开且无最终回执时保留会话并显示待确认。
+- 待确认的当前派发收到健康属主的同轮 `running` 回执后恢复显示。真实停止还在等待时保留停止状态，只有匹配原停止请求的拒绝才解除该状态。恢复过程只回写本机数据。
 - 定时任务历史打开 Codex 的本地 automation 深链，或通过 Antigravity 桌面「Automations」打开详情。定位使用任务自身的 `native_id`，日志按钮保持打开运行日志。
 
 - Antigravity 完成回执的 `reply_evidence` 包含本轮助手日志行的 `offset`、`length` 和 `step_index`。桥先匹配本轮用户提示词，再记录已完成助手消息的位置。接收端核对该行，缺失证据的旧回执保留待确认，避免引用其他轮次。
 - Codex 通过具备 `codex` URL 处理能力的 Codex 桌面应用受理本地 automation 深链。结果区分应用未安装、链接无法受理和 macOS 已受理。
 - Antigravity 历史跳转通过辅助功能接口替换搜索框的整个查询值。同一窗口的网页区域先读到本轮唯一查询的中英文空结果，再按 `native_id` 筛选。完整读到稳定的多个候选时停留在列表。唯一候选公开 ID 时要求精确匹配，未公开 ID 时只允许点击已识别的本地定时任务行。结果以详情路径 `/sidecars/<native_id>` 为准。
+
+### 按失败事件再次尝试
+
+- 「最近手动执行」「待办对话」「近 7 天记录」「未读告警」都用同一 `event_id` 读取原因和发起事件重试。外部监控事件只提供原工具详情和通知入口。
+- 所有本机开始动作共用 SQLite 占位。定时任务派发前重新读取支持来源的配置与运行快照，发现正在运行或排队时拦截。普通待办重新从当前清单查找可唯一定位的未完成条目，并检查原会话可读取的运行证据。独立调度器仍可能在占位之后开始。
+- 本机终止失败且仍为最新一轮时可再次尝试。原轮可能产生副作用或外部调度器仍启用时，确认提示涵盖当前风险，再按最新配置派发。每条原失败最多认领一条直接子轮。
+- Antigravity 桥接的终结回执可附带白名单 `failure_code` 和 `execution_started`，未能确认执行结果时返回 `unconfirmed`。旧桥接的超时或无法确定接单边界的通用错误也按待确认处理。原始响应保留在日志或桌面详情。

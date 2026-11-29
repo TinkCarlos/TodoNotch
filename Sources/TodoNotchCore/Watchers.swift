@@ -85,6 +85,27 @@ public final class TaskDiscoveryService: @unchecked Sendable {
         return DiscoveredSnapshot(tasks: allTasks, newEvents: allEvents, pendingInbox: pendingInbox)
     }
 
+    /// Read the source again at admission. Discovery caches can predate a scheduler starting a run.
+    public func scheduledTaskForAdmission(_ task: MonitoredTask) -> (task: MonitoredTask, busy: Bool)? {
+        let snapshot: ([MonitoredTask], [RunEvent])
+        switch task.source {
+        case .antigravity: snapshot = scanAntigravity()
+        case .codex: snapshot = scanCodex()
+        case .claude: snapshot = scanClaude()
+        default: return nil
+        }
+        guard let current = snapshot.0.first(where: { $0.taskKey == task.taskKey }) else { return nil }
+        if task.source == .codex {
+            guard let busy = codexHasInFlightRun(current.nativeId, byThread: false) else { return nil }
+            return (current, busy)
+        }
+        let busy = current.lastRunStatus == .running
+            || (task.source == .claude && snapshot.1.contains { $0.taskKey == current.taskKey && $0.status == .running })
+        if current.sourceStatus == "active", current.lastRunStatus == .unknown,
+           task.source == .antigravity, current.nextDueAt == nil { return nil }
+        return (current, busy)
+    }
+
     // MARK: - Antigravity Read-Only Watcher
 
     public func scanAntigravity() -> ([MonitoredTask], [RunEvent]) {
@@ -115,6 +136,21 @@ public final class TaskDiscoveryService: @unchecked Sendable {
             // Read sidecar.log tail (read-only) for last 7 days of runs, next_due_at, and latest status
             let logURL = dataRoot.appendingPathComponent(id).appendingPathComponent("logs/sidecar.log")
             let parsedLog = parseAntigravityLog(logURL, now: now)
+            // `agentapi new-conversation` exits 0 as soon as the conversation is created; check its transcript.
+            let latestInFlight: Bool = {
+                guard !parsedLog.restartedSinceLastRun,
+                      parsedLog.status == .success,
+                      let latest = parsedLog.runs.last,
+                      latest.status == .success,
+                      let cid = latest.conversationId,
+                      UUID(uuidString: cid) != nil else { return false }
+                let tPath = homeDir
+                    .appendingPathComponent(".gemini/antigravity/brain/\(cid)/.system_generated/logs/transcript.jsonl").path
+                if fm.fileExists(atPath: tPath) {
+                    return ConversationTracker.antigravityTranscriptIsInFlight(path: tPath, now: now)
+                }
+                return now >= latest.completedAt && (now - latest.completedAt) <= 30
+            }()
 
             let task = MonitoredTask(
                 taskKey: taskKey,
@@ -126,13 +162,14 @@ public final class TaskDiscoveryService: @unchecked Sendable {
                 notifyLevel: defaultLevel,
                 configPath: cfgURL.path,
                 lastRunAt: parsedLog.lastCompletedAt,
-                lastRunStatus: parsedLog.status,
+                lastRunStatus: latestInFlight ? .running : parsedLog.status,
                 nextDueAt: parsedLog.nextDueAt,
                 updatedAt: now
             )
             tasks.append(task)
 
-            for run in parsedLog.runs {
+            let completedRuns = latestInFlight ? Array(parsedLog.runs.dropLast()) : parsedLog.runs
+            for run in completedRuns {
                 let marker = run.conversationId ?? String(run.completedAt)
                 let summary = run.status == .error
                     ? "执行失败"
@@ -163,6 +200,7 @@ public final class TaskDiscoveryService: @unchecked Sendable {
         var lastCompletedAt: Int64?
         var nextDueAt: Int64?
         var status: RunStatus = .unknown
+        var restartedSinceLastRun: Bool = false
         var runs: [AgyRunEntry] = []
     }
 
@@ -184,6 +222,7 @@ public final class TaskDiscoveryService: @unchecked Sendable {
         utcFmt.timeZone = TimeZone(secondsFromGMT: 0)
         let sevenDaysAgo = now - 7 * 86400
         var lastConvId: String?
+        var settledStatus: RunStatus = .unknown
 
         for line in text.components(separatedBy: .newlines) {
             if line.contains("\"conversationId\""),
@@ -198,6 +237,8 @@ public final class TaskDiscoveryService: @unchecked Sendable {
             }
             if line.contains("[schedule] Command completed successfully") {
                 out.status = .success
+                out.restartedSinceLastRun = false
+                settledStatus = .success
                 let prefix = String(line.prefix(19))
                 if let d = utcFmt.date(from: prefix) {
                     let ts = Int64(d.timeIntervalSince1970)
@@ -208,6 +249,8 @@ public final class TaskDiscoveryService: @unchecked Sendable {
                 }
             } else if line.contains("[schedule] Command failed") || line.contains("[schedule] Error") {
                 out.status = .error
+                out.restartedSinceLastRun = false
+                settledStatus = .error
                 let prefix = String(line.prefix(19))
                 if let d = utcFmt.date(from: prefix) {
                     let ts = Int64(d.timeIntervalSince1970)
@@ -216,6 +259,13 @@ public final class TaskDiscoveryService: @unchecked Sendable {
                         out.runs.append(AgyRunEntry(completedAt: ts, status: .error, conversationId: lastConvId))
                     }
                 }
+            } else if line.contains("[schedule] Triggering command") {
+                out.status = .running
+                out.restartedSinceLastRun = false
+            } else if line.contains("[schedule] Shutting down") || line.contains("[schedule] Scheduler started") {
+                // A restart ends any trigger that never logged its outcome.
+                out.status = settledStatus
+                out.restartedSinceLastRun = true
             } else if line.contains("Next execution scheduled"),
                       let atRange = line.range(of: #"\(at (\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}) UTC\)"#, options: .regularExpression) {
                 let frag = String(line[atRange])
@@ -299,16 +349,58 @@ public final class TaskDiscoveryService: @unchecked Sendable {
         var runs: [RunEntry] = []
     }
 
-    private func readCodexDBReadOnly(now: Int64) -> [String: CodexDBMeta] {
-        let dbPath = homeDir.appendingPathComponent(".codex/sqlite/codex.db").path
-        guard FileManager.default.fileExists(atPath: dbPath) else { return [:] }
+    private var codexDBPath: String {
+        homeDir.appendingPathComponent(".codex/sqlite/codex.db").path
+    }
+
+    private func openCodexDBReadOnly() -> OpaquePointer? {
         var db: OpaquePointer?
-        guard sqlite3_open_v2(dbPath, &db, SQLITE_OPEN_READONLY, nil) == SQLITE_OK else {
+        guard sqlite3_open_v2(codexDBPath, &db, SQLITE_OPEN_READONLY, nil) == SQLITE_OK else {
             if let db { sqlite3_close(db) }
-            return [:]
+            return nil
         }
-        defer { sqlite3_close(db) }
         sqlite3_busy_timeout(db, 1000)
+        return db
+    }
+
+    public func conversationIsInFlight(_ target: ResolvedTodoTarget) -> Bool {
+        guard target.sessionExists else { return false }
+        if target.agent == "codex", !target.sessionId.isEmpty, codexHasInFlightRun(target.sessionId, byThread: true) == true {
+            return true
+        }
+        return ConversationTracker.conversationIsInFlight(target)
+    }
+
+    private func codexHasInFlightRun(_ nativeId: String, byThread: Bool) -> Bool? {
+        guard let db = openCodexDBReadOnly() else { return nil }
+        defer { sqlite3_close(db) }
+        var statement: OpaquePointer?
+        let column = byThread ? "thread_id" : "automation_id"
+        let sql = "SELECT status FROM automation_runs WHERE \(column) = ?;"
+        guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK else { return nil }
+        defer { sqlite3_finalize(statement) }
+        return nativeId.withCString { value in
+            guard sqlite3_bind_text(statement, 1, value, -1, nil) == SQLITE_OK else { return nil }
+            var result = sqlite3_step(statement)
+            while result == SQLITE_ROW {
+                if let raw = sqlite3_column_text(statement, 0), codexRunStatus(String(cString: raw)) == .running { return true }
+                result = sqlite3_step(statement)
+            }
+            return result == SQLITE_DONE ? false : nil
+        }
+    }
+
+    private func codexRunStatus(_ value: String) -> RunStatus {
+        let raw = value.lowercased()
+        if raw.contains("fail") || raw.contains("err") || raw.contains("timeout") { return .error }
+        if raw.contains("cancel") || raw.contains("interrupt") || raw.contains("stop") || raw.contains("abort") { return .stopped }
+        if raw.contains("run") || raw.contains("pend") || raw.contains("progress") || raw.contains("queue") || raw == "starting" { return .running }
+        return .success
+    }
+
+    private func readCodexDBReadOnly(now: Int64) -> [String: CodexDBMeta] {
+        guard let db = openCodexDBReadOnly() else { return [:] }
+        defer { sqlite3_close(db) }
 
         var out: [String: CodexDBMeta] = [:]
         var stmt: OpaquePointer?
@@ -337,16 +429,7 @@ public final class TaskDiscoveryService: @unchecked Sendable {
                 let stRaw = sqlite3_column_text(stmt, 2).map { String(cString: $0).lowercased() } ?? ""
                 let summary = sqlite3_column_text(stmt, 3).map { String(cString: $0) } ?? ""
                 let updated = normalizeUnixSeconds(sqlite3_column_int64(stmt, 4))
-                let status: RunStatus
-                if stRaw.contains("fail") || stRaw.contains("err") || stRaw.contains("timeout") {
-                    status = .error
-                } else if stRaw.contains("cancel") || stRaw.contains("interrupt") || stRaw.contains("stop") || stRaw.contains("abort") {
-                    status = .stopped
-                } else if stRaw.contains("run") || stRaw.contains("pend") || stRaw.contains("progress") || stRaw.contains("queue") {
-                    status = .running
-                } else {
-                    status = .success
-                }
+                let status = codexRunStatus(stRaw)
                 var m = out[aid] ?? CodexDBMeta()
                 if m.lastStatus == .unknown {
                     m.lastStatus = status
@@ -839,7 +922,7 @@ public final class TaskDiscoveryService: @unchecked Sendable {
 
     private func mapRunStatus(_ raw: String) -> RunStatus {
         if raw.contains("fail") || raw.contains("err") { return .error }
-        if raw.contains("run") || raw.contains("pend") { return .running }
+        if raw.contains("run") || raw.contains("pend") || raw.contains("queue") || raw.contains("progress") || raw == "starting" { return .running }
         if raw.contains("miss") { return .missed }
         if raw.contains("attn") || raw.contains("warn") { return .attention }
         return .success
@@ -956,6 +1039,7 @@ public final class TaskDiscoveryService: @unchecked Sendable {
                   let data = try? Data(contentsOf: url),
                   let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                   let eventId = obj["event_id"] as? String, !eventId.isEmpty,
+                  !eventId.hasPrefix("dispatch:"),
                   let taskId = obj["task_id"] as? String, !taskId.isEmpty,
                   let statusRaw = obj["status"] as? String,
                   let status = RunStatus(rawValue: statusRaw), status != .stopped else {

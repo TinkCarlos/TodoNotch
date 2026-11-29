@@ -2,6 +2,15 @@ import Cocoa
 import SwiftUI
 import TodoNotchCore
 
+struct RetryConfirmState: Equatable {
+    var eventId: String
+    var message: String
+}
+
+enum SettingsField: Hashable {
+    case vaultPath, dndStart, dndEnd, webhookURL
+}
+
 @MainActor
 final class AppViewModel: ObservableObject {
     @Published var tasks: [MonitoredTask] = []
@@ -12,12 +21,24 @@ final class AppViewModel: ObservableObject {
     @Published var selectedTodoKeys: Set<String> = []
     @Published var dispatchesByKey: [String: TodoDispatchRecord] = [:]
     @Published var stoppingKeys: Set<String> = []
+    @Published var attemptingRetryEventIds: Set<String> = []
+    @Published var retryConfirm: RetryConfirmState?
     @Published var conversationTurnsByKey: [String: [ConversationTurn]] = [:]
     @Published var expandedTodoKey: String? = nil
     @Published var health: LmemoryHealth = LmemoryHealth(state: .unknown, detail: "")
-    @Published var config: AppConfig = AppConfig()
+    @Published var config: AppConfig = AppConfig() {
+        didSet {
+            if oldValue.focusMode != config.focusMode || oldValue.dndEnabled != config.dndEnabled
+                || oldValue.dndStart != config.dndStart || oldValue.dndEnd != config.dndEnd {
+                recomputeRobot()
+            }
+            if !config.webhookEnabled, openSettingsDropdownID == "webhookKind" {
+                openSettingsDropdownID = nil
+            }
+        }
+    }
     @Published var activeLanguage: AppLanguage = .zhHans
-    @Published var robotPresentation: RobotPresentation = RobotPresentation(mood: .idle, showMutedBadge: false, animateIdle: true)
+    @Published private(set) var robotPresentation = RobotPresentation(mood: .idle, showMutedBadge: false, animateIdle: true)
 
     // Light toast state
     @Published var toastVisible = false
@@ -36,8 +57,10 @@ final class AppViewModel: ObservableObject {
     @Published var settingsStatusMsg: String = ""
     @Published var settingsStatusIsError: Bool = false
     @Published var dndErrorMsg: String = ""
+    @Published var openSettingsDropdownID: String?
     @Published var isRefreshing: Bool = false
     @Published var saveFeedbackActive: Bool = false
+    @Published private(set) var settingsErrorField: SettingsField?
 
     // Onboarding state
     @Published var showOnboarding = false
@@ -46,6 +69,8 @@ final class AppViewModel: ObservableObject {
     @Published var isDeploying = false
 
     let store: SQLiteStore
+    private let canPersistLocalRuns: Bool
+    private let isolatedVault: URL?
     let secrets: SecretStoreProtocol
     let discovery: TaskDiscoveryService
     let pushDispatcher: PushDispatcher
@@ -59,6 +84,9 @@ final class AppViewModel: ObservableObject {
     var onLanguageChanged: (() -> Void)?
 
     private var recentSuccessUntil: Date?
+    private var robotCycle = RobotExpressionCycle()
+    private var robotChangeTask: Task<Void, Never>?
+    private var robotChangeDeadline: TimeInterval?
     private var toastDismissTask: Task<Void, Never>?
     private var desktopNavigationToastDismissTask: Task<Void, Never>?
     private var inlineNoticeDismissTask: Task<Void, Never>?
@@ -69,7 +97,7 @@ final class AppViewModel: ObservableObject {
     private var sleepIntervals: [(Int64, Int64)] = []
     private var wakeGraceUntil: Int64 = 0
     private var tickCounter = 0
-    private var bridgeStopRequests: [String: String] = [:]
+    private var pendingStartReceipts: [String: UUID] = [:]
     private var isPollingTodoCompletions = false
     private var todoPollFingerprints: [String: String] = [:]
     private static let todoPollIntervalTicks = 100
@@ -77,29 +105,40 @@ final class AppViewModel: ObservableObject {
 
     var personalTodosOpen: [TodoItem] { todos.filter { $0.section == "personal" && !$0.done } }
     var projectTodosOpen: [TodoItem] { todos.filter { $0.section == "project" && !$0.done } }
+    private var openTodoCount: Int {
+        todos.lazy.filter { !$0.done && ($0.section == "personal" || $0.section == "project") }.count
+    }
     var unreadAlertEvents: [RunEvent] { events.filter { !$0.isRead && ($0.status == .error || $0.status == .missed) } }
     var totalBadgeCount: Int {
         unreadAlertEvents.count + personalTodosOpen.count + projectTodosOpen.count
     }
 
-    init() {
+    convenience init() {
         let appSupport = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/Application Support/TodoNotch")
         let dbPath = appSupport.appendingPathComponent("state.sqlite3").path
+        let persistedStore: SQLiteStore?
         do {
-            self.store = try SQLiteStore(path: dbPath)
+            persistedStore = try SQLiteStore(path: dbPath)
         } catch {
-            // Corruption fallback: backup and recreate cleanly
-            let bak = dbPath + ".corrupt-\(Int(Date().timeIntervalSince1970))"
-            try? FileManager.default.moveItem(atPath: dbPath, toPath: bak)
-            self.store = (try? SQLiteStore(path: dbPath)) ?? (try! SQLiteStore(path: ":memory:"))
+            // A lock or I/O error is not corruption. Leave the original database in place.
+            if SQLiteStore.isCorrupt(error) {
+                let backup = dbPath + ".corrupt-\(Int(Date().timeIntervalSince1970))"
+                if (try? FileManager.default.moveItem(atPath: dbPath, toPath: backup)) != nil {
+                    persistedStore = try? SQLiteStore(path: dbPath)
+                } else {
+                    persistedStore = nil
+                }
+            } else {
+                persistedStore = nil
+            }
         }
-        self.secrets = KeychainSecretStore()
-        self.discovery = TaskDiscoveryService()
-        self.pushDispatcher = PushDispatcher(store: store, secrets: secrets)
-        self.installer = LmemoryInstallerService(store: store)
-
-        self.config = store.loadConfig()
+        self.init(
+            store: persistedStore ?? (try! SQLiteStore(path: ":memory:")),
+            canPersistLocalRuns: persistedStore != nil,
+            secrets: KeychainSecretStore(),
+            discovery: TaskDiscoveryService()
+        )
         if self.config.vaultPath.isEmpty {
             let resolved = discovery.resolveVaultPath(configuredVault: "")
             if !resolved.isEmpty {
@@ -107,29 +146,63 @@ final class AppViewModel: ObservableObject {
                 store.saveConfig(self.config)
             }
         }
-        self.activeLanguage = IPLanguageResolver.resolveEffective(
-            mode: self.config.languageMode,
-            detectedCountry: self.config.detectedIPCountry
-        )
-        self.health = LmemoryHealth(state: .unknown, detail: L10n.detectingHealth(self.activeLanguage))
-
         refreshSecretPreviews()
         loadTodoPollFingerprints()
         reloadFromLocalState()
         setupSleepObservers()
-        startBackgroundTimers()
-        detectedEnv = installer.detectEnvironment(configuredVault: config.vaultPath)
-        if !config.onboardingDone {
-            runFirstInstallBootstrap()
+        NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in self?.recomputeRobot() }
         }
-        if config.languageMode == .auto {
-            detectIPCountryIfNeeded()
+        if canPersistLocalRuns {
+            startBackgroundTimers()
+            detectedEnv = installer.detectEnvironment(configuredVault: config.vaultPath)
+            if !config.onboardingDone { runFirstInstallBootstrap() }
+            if config.languageMode == .auto { detectIPCountryIfNeeded() }
+        } else {
+            showInlineNotice(L10n.dispatchHistorySaveFailed(activeLanguage))
         }
+    }
+
+    init(store: SQLiteStore, canPersistLocalRuns: Bool = true, secrets: SecretStoreProtocol,
+         discovery: TaskDiscoveryService, isolatedVault: URL? = nil) {
+        self.store = store
+        self.canPersistLocalRuns = canPersistLocalRuns
+        self.isolatedVault = isolatedVault
+        self.secrets = secrets
+        self.discovery = discovery
+        self.pushDispatcher = PushDispatcher(store: store, secrets: secrets)
+        self.installer = LmemoryInstallerService(homeDir: discovery.homeDir, store: store)
+        self.config = store.loadConfig()
+        self.activeLanguage = IPLanguageResolver.resolveEffective(mode: config.languageMode, detectedCountry: config.detectedIPCountry)
+        self.health = LmemoryHealth(state: .unknown, detail: L10n.detectingHealth(activeLanguage))
+    }
+
+    /// The signed app can exercise its actual UI without the daily store, Keychain, or background services.
+    static func isolatedUIValidation(home: URL) throws -> AppViewModel {
+        let notes = home.appendingPathComponent("05 时间日志", isDirectory: true)
+        try FileManager.default.createDirectory(
+            at: notes, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700]
+        )
+        let personal = (1...3).map { "- [ ] 验收个人待办 \($0)" }
+        let project = (1...10).map { "- [ ] 验收项目待办 \($0)" }
+        let markdown = (["## 亲自处理"] + personal + ["## 进行中"] + project).joined(separator: "\n")
+        try markdown.write(to: notes.appendingPathComponent("每日待办.md"), atomically: true, encoding: .utf8)
+        let store = try SQLiteStore(path: ":memory:")
+        guard store.saveConfig(AppConfig(vaultPath: home.path, onboardingDone: true, languageMode: .zhHans)) else {
+            throw CocoaError(.fileWriteUnknown)
+        }
+        let model = AppViewModel(store: store, canPersistLocalRuns: false, secrets: InMemorySecretStore(),
+                                 discovery: TaskDiscoveryService(homeDir: home), isolatedVault: home)
+        model.reloadFromLocalState()
+        return model
     }
 
     // MARK: - Language & IP Auto-Detection (REQ-007)
 
     func detectIPCountryIfNeeded() {
+        guard canPersistLocalRuns else { return }
         Task { [weak self] in
             guard let country = await IPLanguageResolver.fetchIPCountryCode(timeout: 3.0) else {
                 return
@@ -156,7 +229,7 @@ final class AppViewModel: ObservableObject {
 
     func setLanguageMode(_ mode: LanguageMode) {
         config.languageMode = mode
-        store.saveConfig(config)
+        store.setSetting("language_mode", value: mode.rawValue)
         let resolved = IPLanguageResolver.resolveEffective(
             mode: mode,
             detectedCountry: config.detectedIPCountry
@@ -165,6 +238,7 @@ final class AppViewModel: ObservableObject {
         dndErrorMsg = ""
         settingsStatusMsg = ""
         settingsStatusIsError = false
+        settingsErrorField = nil
         refreshSecretPreviews()
         loadTodosMarkdown()
         onLanguageChanged?()
@@ -191,9 +265,7 @@ final class AppViewModel: ObservableObject {
         let inst = installer
         let lang = activeLanguage
         let st = store
-        let scannerPath = Bundle.main.path(forResource: "scan_todos", ofType: "py")
-            ?? FileManager.default.homeDirectoryForCurrentUser
-                .appendingPathComponent("projects/TodoNotch/scan_todos.py").path
+        let scannerPath = TodoCompletionPoller.scannerPath
         let todoOutPath = URL(fileURLWithPath: vault).appendingPathComponent("05 时间日志/每日待办.md").path
         let lastScanOut = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/Application Support/TodoNotch/initial-scan.json").path
@@ -232,9 +304,12 @@ final class AppViewModel: ObservableObject {
                 guard let self else { return }
                 self.deployResults = results
                 self.isDeploying = false
-                if self.config.vaultPath.isEmpty { self.config.vaultPath = vault }
+                if self.config.vaultPath.isEmpty {
+                    self.config.vaultPath = vault
+                    self.store.setSetting("vault_path", value: vault)
+                }
                 self.config.onboardingDone = true
-                self.store.saveConfig(self.config)
+                self.store.setSetting("onboarding_done", value: "1")
                 self.detectedEnv = self.installer.detectEnvironment(configuredVault: self.config.vaultPath)
                 self.loadTodosMarkdown()
                 self.runFullDiscovery(isInitialSeed: false)
@@ -295,15 +370,22 @@ final class AppViewModel: ObservableObject {
         loadTodosMarkdown()
         let savedDispatches = store.listTodoDispatches()
         self.dispatchesByKey = Dictionary(uniqueKeysWithValues: savedDispatches.map { ($0.todoKey, $0) })
-        self.health = discovery.readLmemoryHealth(configuredVault: config.vaultPath)
+        self.health = discovery.readLmemoryHealth(configuredVault: effectiveVaultPath)
         recomputeRobot()
         reconcileDispatchesAsync()
     }
 
     func refreshAllNow() {
+        guard canPersistLocalRuns else {
+            showInlineNotice(L10n.dispatchHistorySaveFailed(activeLanguage))
+            return
+        }
         isRefreshing = true
         runFullDiscovery(isInitialSeed: false)
         loadTodosMarkdown()
+        let saved = store.listTodoDispatches()
+        dispatchesByKey = Dictionary(uniqueKeysWithValues: saved.map { ($0.todoKey, $0) })
+        refreshDispatchHistory()
         reconcileDispatchesAsync()
         pollTodoCompletionsAsync(trigger: "manual")
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.65) { [weak self] in
@@ -397,6 +479,7 @@ final class AppViewModel: ObservableObject {
     }
 
     private func ingestPendingInbox(_ items: [PendingInboxEvent], suppressPopup: Bool) {
+        guard canPersistLocalRuns else { return }
         for item in items {
             let result = ingestEvent(item.event, suppressPopup: suppressPopup)
             if result == .inserted || result == .duplicate {
@@ -411,29 +494,7 @@ final class AppViewModel: ObservableObject {
         guard result == .inserted else { return result }
         guard !suppressPopup else { return result }
 
-        let taskLevel = tasks.first(where: { $0.taskKey == ev.taskKey })?.notifyLevel ?? .normal
-        let dnd = isDNDActiveNow()
-        let action = NotificationPolicy.decide(eventStatus: ev.status, taskLevel: taskLevel, isDND: dnd)
-
-        switch action {
-        case .silentOnly:
-            break
-        case .lightToast:
-            recentSuccessUntil = Date().addingTimeInterval(5.5)
-            triggerLightToast(
-                title: L10n.displayTaskName(ev.taskName, source: ev.source, lang: activeLanguage),
-                summary: L10n.displayEventSummary(ev.summary, status: ev.status, lang: activeLanguage)
-            )
-        case .fullPopup(let pushExternal):
-            onRequestShowMainPopup?()
-            if pushExternal {
-                let cfg = config
-                let lang = activeLanguage
-                Task.detached { [pushDispatcher] in
-                    await pushDispatcher.dispatch(event: ev, config: cfg, lang: lang)
-                }
-            }
-        }
+        presentNotification(ev)
         return result
     }
 
@@ -478,8 +539,10 @@ final class AppViewModel: ObservableObject {
 
     // MARK: - Legacy .trigger & 每日待办.md Sync
 
+    private var effectiveVaultPath: String { isolatedVault?.path ?? config.vaultPath }
+
     var todoMarkdownPath: String {
-        let base = discovery.resolveVaultPath(configuredVault: config.vaultPath)
+        let base = discovery.resolveVaultPath(configuredVault: effectiveVaultPath)
         guard !base.isEmpty else { return "" }
         return URL(fileURLWithPath: base).appendingPathComponent("05 时间日志/每日待办.md").path
     }
@@ -508,6 +571,8 @@ final class AppViewModel: ObservableObject {
     }
 
     func loadTodosMarkdown() {
+        let previousCount = openTodoCount
+        defer { if openTodoCount != previousCount { recomputeRobot() } }
         let path = todoMarkdownPath
         guard !path.isEmpty, let txt = try? String(contentsOfFile: path, encoding: .utf8) else {
             todos = []
@@ -523,24 +588,7 @@ final class AppViewModel: ObservableObject {
     }
 
     func toggleTodo(_ item: TodoItem) {
-        let path = todoMarkdownPath
-        guard !path.isEmpty,
-              let txt = try? String(contentsOfFile: path, encoding: .utf8),
-              let updated = TodoMarkdownParser.toggleTodo(in: txt, todoKey: item.todoKey, preferredLineIndex: item.id) else {
-            showInlineNotice(L10n.todoWritebackFailed(activeLanguage))
-            loadTodosMarkdown()
-            return
-        }
-        do {
-            try updated.write(toFile: path, atomically: true, encoding: .utf8)
-        } catch {
-            showInlineNotice(L10n.todoWritebackFailed(activeLanguage))
-            loadTodosMarkdown()
-            return
-        }
-        selectedTodoKeys.remove(item.todoKey)
-        loadTodosMarkdown()
-        recomputeRobot()
+        markTodosDone([item])
     }
 
     // MARK: - One-Click Todo Dispatch & Conversation Tracking
@@ -561,38 +609,40 @@ final class AppViewModel: ObservableObject {
     }
 
     func markSelectedTodosDone() {
-        let targets = (personalTodosOpen + projectTodosOpen)
-            .filter { selectedTodoKeys.contains($0.todoKey) }
-            .sorted { $0.id > $1.id }
-        guard !targets.isEmpty else { return }
-        let path = todoMarkdownPath
-        guard !path.isEmpty, var txt = try? String(contentsOfFile: path, encoding: .utf8) else {
-            showInlineNotice(L10n.todoWritebackFailed(activeLanguage))
+        markTodosDone((personalTodosOpen + projectTodosOpen).filter { selectedTodoKeys.contains($0.todoKey) })
+    }
+
+    private func markTodosDone(_ items: [TodoItem]) {
+        guard !items.isEmpty else { return }
+        defer {
             loadTodosMarkdown()
-            return
-        }
-        var matched = 0
-        for item in targets {
-            if let next = TodoMarkdownParser.toggleTodo(in: txt, todoKey: item.todoKey, preferredLineIndex: item.id) {
-                txt = next
-                matched += 1
-            }
-        }
-        guard matched > 0 else {
-            showInlineNotice(L10n.todoWritebackFailed(activeLanguage))
-            loadTodosMarkdown()
-            return
+            recomputeRobot()
         }
         do {
-            try txt.write(toFile: path, atomically: true, encoding: .utf8)
+            let completed = try TodoMarkdownFile.update(path: todoMarkdownPath, runningKeys: runningTodoKeysForWrite) { original, blocked in
+                let rowsByKey = Dictionary(grouping: TodoMarkdownParser.parse(original).items, by: \.todoKey)
+                let targets = items.compactMap { item -> TodoItem? in
+                    guard !blocked.contains(item.todoKey), let matches = rowsByKey[item.todoKey], matches.count == 1,
+                          let live = matches.first, !live.done, live.section == item.section, live.project == item.project,
+                          TodoMarkdownParser.todoMainText(live.text) == TodoMarkdownParser.todoMainText(item.text)
+                    else { return nil }
+                    return live
+                }
+                var updated = original
+                var written = Set<String>()
+                for row in targets where !written.contains(row.todoKey) {
+                    if let next = TodoMarkdownParser.toggleLine(in: updated, lineIndex: row.id) {
+                        updated = next
+                        written.insert(row.todoKey)
+                    }
+                }
+                return (updated, written)
+            }
+            if completed.isEmpty { showInlineNotice(L10n.todoWritebackFailed(activeLanguage)) }
+            selectedTodoKeys.subtract(completed)
         } catch {
             showInlineNotice(L10n.todoWritebackFailed(activeLanguage))
-            loadTodosMarkdown()
-            return
         }
-        selectedTodoKeys.removeAll()
-        loadTodosMarkdown()
-        recomputeRobot()
     }
 
     // MARK: - 5-Minute Todo Completion Polling
@@ -606,121 +656,96 @@ final class AppViewModel: ObservableObject {
         todoPollFingerprints = map
     }
 
-    private func persistTodoPollFingerprints() {
-        let validKeys = Set(todos.map(\.todoKey))
-        if !validKeys.isEmpty {
-            todoPollFingerprints = todoPollFingerprints.filter { validKeys.contains($0.key) }
+    private func persistTodoPollFingerprints(_ confirmed: [String: String]) -> Bool {
+        guard !confirmed.isEmpty else { return true }
+        let updated = todoPollFingerprints.merging(confirmed) { _, fresh in fresh }
+        guard let data = try? JSONEncoder().encode(updated),
+              let json = String(data: data, encoding: .utf8),
+              store.setSetting(Self.todoPollFingerprintsSettingKey, value: json)
+        else { return false }
+        todoPollFingerprints = updated
+        return true
+    }
+
+    private func runningTodoKeysForWrite() throws -> Set<String> {
+        guard let persisted = store.listTodoDispatchesChecked() else { throw CocoaError(.fileReadUnknown) }
+        let active = (Array(dispatchesByKey.values) + persisted).filter {
+            $0.status == .running || $0.status == .stopping
         }
-        guard let data = try? JSONEncoder().encode(todoPollFingerprints),
-              let json = String(data: data, encoding: .utf8) else {
-            return
-        }
-        store.setSetting(Self.todoPollFingerprintsSettingKey, value: json)
+        return stoppingKeys.union(active.map(\.todoKey))
     }
 
     func pollTodoCompletionsAsync(trigger: String) {
-        guard !isPollingTodoCompletions, sleepStartedAt == nil else { return }
+        guard canPersistLocalRuns, !isPollingTodoCompletions, sleepStartedAt == nil else { return }
         let path = todoMarkdownPath
-        guard !path.isEmpty else { return }
-        let openTodos = personalTodosOpen + projectTodosOpen
-        guard !openTodos.isEmpty else { return }
+        guard !path.isEmpty, FileManager.default.fileExists(atPath: path) else { return }
+        guard let runningKeys = try? runningTodoKeysForWrite() else {
+            store.appendAudit(action: "todo_poll_check", target: "", result: "error", detail: "Cannot read dispatch state")
+            return
+        }
 
         isPollingTodoCompletions = true
-        let runningKeys = Set(dispatchesByKey.values.filter { $0.status == .running }.map(\.todoKey))
-        let vault = config.vaultPath
+        let vault = URL(fileURLWithPath: path).deletingLastPathComponent().deletingLastPathComponent().path
         let prevFingerprints = todoPollFingerprints
-
+        let home = discovery.homeDir
         DispatchQueue.global(qos: .utility).async { [weak self] in
-            guard let markdown = try? String(contentsOfFile: path, encoding: .utf8) else {
+            do {
+                let target = URL(fileURLWithPath: path)
+                let markdown = try String(contentsOf: target, encoding: .utf8)
+                let createdAt = (try? target.resourceValues(forKeys: [.creationDateKey]).creationDate)
+                    .map { Int64($0.timeIntervalSince1970) } ?? ConversationTracker.fileMtime(path)
+                let baseline = TodoCompletionPoller.parseTodoBaselineTimestamp(
+                    markdown: markdown, fileMtime: createdAt, overlapSeconds: 0
+                )
+                let candidates = try TodoCompletionPoller.collectPollCandidates(
+                    markdown: markdown, runningTodoKeys: runningKeys, baselineTs: max(0, baseline - 600),
+                    discoverySince: baseline, previousFingerprints: prevFingerprints, vaultPath: vault, homeDir: home
+                )
+                let result = TodoCompletionPoller.verifyCandidates(candidates: candidates)
                 Task { @MainActor [weak self] in
-                    self?.isPollingTodoCompletions = false
+                    self?.finishTodoPoll(path: path, trigger: trigger, candidates: candidates, result: result)
                 }
-                return
-            }
-            let fileMtime = ConversationTracker.fileMtime(path)
-            let baselineTs = TodoCompletionPoller.parseTodoBaselineTimestamp(
-                markdown: markdown,
-                fileMtime: fileMtime
-            )
-            let candidates = TodoCompletionPoller.collectChangedCandidates(
-                openTodos: openTodos,
-                runningTodoKeys: runningKeys,
-                baselineTs: baselineTs,
-                previousFingerprints: prevFingerprints,
-                vaultPath: vault
-            )
-            guard !candidates.isEmpty else {
+            } catch {
                 Task { @MainActor [weak self] in
-                    self?.isPollingTodoCompletions = false
+                    guard let self else { return }
+                    self.isPollingTodoCompletions = false
+                    self.store.appendAudit(action: "todo_poll_check", target: "scan_todos.py", result: "error",
+                                           detail: "[\(trigger)] evidence scan failed: \(type(of: error))")
                 }
-                return
             }
+        }
+    }
 
-            let result = TodoCompletionPoller.verifyCandidates(candidates: candidates)
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                self.isPollingTodoCompletions = false
-                for (k, v) in result.checkedFingerprints {
-                    self.todoPollFingerprints[k] = v
-                }
-                self.persistTodoPollFingerprints()
-
-                if !result.completedVerdicts.isEmpty,
-                   let freshMarkdown = try? String(contentsOfFile: path, encoding: .utf8) {
-                    let currentRunning = Set(
-                        self.dispatchesByKey.values.filter { $0.status == .running }.map(\.todoKey)
-                    )
-                    let applied = TodoCompletionPoller.applyAutoCompletions(
-                        to: freshMarkdown,
-                        verdicts: result.completedVerdicts,
-                        runningTodoKeys: currentRunning
-                    )
-                    if !applied.completedKeys.isEmpty {
-                        do {
-                            try applied.updatedMarkdown.write(toFile: path, atomically: true, encoding: .utf8)
-                            let completedSet = Set(applied.completedKeys)
-                            for key in applied.completedKeys {
-                                self.selectedTodoKeys.remove(key)
-                            }
-                            let labels = self.todos
-                                .filter { completedSet.contains($0.todoKey) }
-                                .map { "[\($0.project)]" }
-                            let reasons = result.completedVerdicts
-                                .filter { completedSet.contains($0.todoKey) }
-                                .map { "\($0.todoKey): \($0.reason)" }
-                                .joined(separator: "; ")
-                            self.store.appendAudit(
-                                action: "todo_auto_complete",
-                                target: result.cliUsed,
-                                result: "ok",
-                                detail: String("[\(trigger)] count=\(applied.completedKeys.count) \(reasons)".prefix(450))
-                            )
-                            self.loadTodosMarkdown()
-                            self.recomputeRobot()
-                            if !self.isDNDActiveNow() {
-                                self.triggerLightToast(
-                                    title: L10n.autoCompletedTodosTitle(applied.completedKeys.count, self.activeLanguage),
-                                    summary: L10n.autoCompletedTodosSummary(labels, self.activeLanguage)
-                                )
-                            }
-                        } catch {
-                            self.store.appendAudit(
-                                action: "todo_auto_complete",
-                                target: result.cliUsed,
-                                result: "error",
-                                detail: String(error.localizedDescription.prefix(300))
-                            )
-                        }
-                    }
-                } else if !result.errorDetail.isEmpty {
-                    self.store.appendAudit(
-                        action: "todo_poll_check",
-                        target: result.attemptedCLIs.joined(separator: ","),
-                        result: "error",
-                        detail: String("[\(trigger)] \(result.errorDetail)".prefix(400))
+    private func finishTodoPoll(path: String, trigger: String, candidates: [TodoEvidencePacket], result: TodoCompletionPollResult) {
+        defer { isPollingTodoCompletions = false }
+        guard path == todoMarkdownPath, sleepStartedAt == nil else { return }
+        do {
+            let applied = try TodoCompletionPoller.writeVerifiedPoll(path: path, candidates: candidates, result: result) {
+                try runningTodoKeysForWrite()
+            }
+            let saved = persistTodoPollFingerprints(applied.fingerprints)
+            let changed = applied.completedKeys.count + applied.progressCount + applied.newCount
+            if changed > 0 {
+                let labels = todos.filter { applied.completedKeys.contains($0.todoKey) }.map { "[\($0.project)]" }
+                selectedTodoKeys.subtract(applied.completedKeys)
+                loadTodosMarkdown()
+                recomputeRobot()
+                if !applied.completedKeys.isEmpty && !isDNDActiveNow() {
+                    triggerLightToast(
+                        title: L10n.autoCompletedTodosTitle(applied.completedKeys.count, activeLanguage),
+                        summary: L10n.autoCompletedTodosSummary(labels, activeLanguage)
                     )
                 }
             }
+            let status = !saved ? "error" : (result.errorDetail.isEmpty ? "ok" : (result.verdicts.isEmpty ? "error" : "partial"))
+            store.appendAudit(
+                action: "todo_poll_check", target: result.attemptedCLIs.joined(separator: ","),
+                result: status,
+                detail: "[\(trigger)] candidates=\(candidates.count) confirmed=\(applied.fingerprints.count) completed=\(applied.completedKeys.count) progress=\(applied.progressCount) new=\(applied.newCount)"
+            )
+        } catch {
+            store.appendAudit(action: "todo_poll_check", target: result.cliUsed, result: "error",
+                              detail: "[\(trigger)] checklist write or status confirmation failed")
         }
     }
 
@@ -732,94 +757,8 @@ final class AppViewModel: ObservableObject {
     }
 
     func dispatchTodo(_ item: TodoItem) {
-        guard (personalTodosOpen + projectTodosOpen).contains(where: { $0.todoKey == item.todoKey }),
-              dispatchesByKey[item.todoKey]?.status != .running else { return }
-        guard preservePendingHistory(beforeRetrying: item.todoKey) else { return }
         selectedTodoKeys.remove(item.todoKey)
-        let vault = config.vaultPath
-        let logDir = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library/Application Support/TodoNotch/dispatch-logs")
-
-        let now = Int64(Date().timeIntervalSince1970)
-        let placeholder = TodoDispatchRecord(
-            todoKey: item.todoKey,
-            dispatchId: UUID().uuidString.lowercased(),
-            project: item.project,
-            todoText: TodoMarkdownParser.stripSourceSuffix(item.text),
-            agent: item.sources.last?.agent ?? "antigravity",
-            sessionId: item.sources.last?.sessionPrefix ?? "",
-            cwd: "",
-            status: .running,
-            summary: "",
-            dispatchedAt: now,
-            updatedAt: now,
-            pid: 0
-        )
-        dispatchesByKey[item.todoKey] = placeholder
-        store.upsertTodoDispatch(placeholder)
-        recomputeRobot()
-
-        dispatchRunner.dispatch(
-            item: item,
-            vaultPath: vault,
-            logDir: logDir,
-            dispatchId: placeholder.dispatchId,
-            requireDesktopSession: true,
-            onStarted: { [weak self] startedRec in
-                Task { @MainActor [weak self] in
-                    guard let self else { return }
-                    guard let current = self.dispatchesByKey[startedRec.todoKey],
-                          current.dispatchId == startedRec.dispatchId, current.status == .running else { return }
-                    if !startedRec.summary.isEmpty, self.stoppingKeys.remove(startedRec.todoKey) != nil {
-                        self.showInlineNotice(L10n.stopFailedNotice(self.activeLanguage) + " " + startedRec.summary)
-                    }
-                    self.store.upsertTodoDispatch(startedRec)
-                    self.dispatchesByKey[startedRec.todoKey] = startedRec
-                    self.recomputeRobot()
-                }
-            },
-            onCompleted: { [weak self] finishedRec in
-                Task { @MainActor [weak self] in
-                    guard let self else { return }
-                    guard self.dispatchesByKey[finishedRec.todoKey]?.dispatchId == finishedRec.dispatchId else { return }
-                    self.stoppingKeys.remove(finishedRec.todoKey)
-                    if finishedRec.status == .stopped {
-                        var stoppedRec = finishedRec
-                        stoppedRec.status = .stopped
-                        stoppedRec.pid = 0
-                        if stoppedRec.summary.isEmpty || stoppedRec.summary == "已手动停止" {
-                            stoppedRec.summary = L10n.taskStoppedSummary(self.activeLanguage)
-                        }
-                        self.store.upsertTodoDispatch(stoppedRec)
-                        self.dispatchesByKey[stoppedRec.todoKey] = stoppedRec
-                        self.store.appendAudit(
-                            action: "dispatch_stop",
-                            target: stoppedRec.todoKey,
-                            result: "stopped",
-                            detail: stoppedRec.dispatchId
-                        )
-                        if self.expandedTodoKey == stoppedRec.todoKey {
-                            self.loadConversationTurnsAsync(for: item, dispatch: stoppedRec)
-                        }
-                        self.recordDispatchRun(stoppedRec)
-                        self.recomputeRobot()
-                        return
-                    }
-                    guard self.saveDispatchCompletion(finishedRec) else { return }
-                    self.store.appendAudit(
-                        action: "todo_dispatch",
-                        target: "\(finishedRec.agent):\(finishedRec.sessionId)",
-                        result: finishedRec.status.rawValue,
-                        detail: finishedRec.summary
-                    )
-                    if self.expandedTodoKey == finishedRec.todoKey {
-                        self.loadConversationTurnsAsync(for: item, dispatch: finishedRec)
-                    }
-                    self.recordDispatchRun(finishedRec)
-                    self.recomputeRobot()
-                }
-            }
-        )
+        startLocalRun(.todo(item))
     }
 
     func toggleConversationDrawer(for item: TodoItem) {
@@ -874,98 +813,176 @@ final class AppViewModel: ObservableObject {
     // MARK: - Manual Scheduled Task Execution & Tracking
 
     func canRunScheduledTask(_ task: MonitoredTask) -> Bool {
-        [.antigravity, .codex, .claude].contains(task.source) && !task.configPath.isEmpty
-    }
-
-    func dispatchScheduledTask(taskKey: String) {
-        guard let task = tasks.first(where: { $0.taskKey == taskKey }) else { return }
-        dispatchScheduledTask(task)
+        RetryRules.supportedSources.contains(task.source) && task.sourceStatus != "removed" && !task.configPath.isEmpty
     }
 
     func dispatchScheduledTask(_ task: MonitoredTask) {
-        guard canRunScheduledTask(task),
-              dispatchesByKey[task.taskKey]?.status != .running else {
+        guard canRunScheduledTask(task) else { return }
+        startLocalRun(.scheduled(task))
+    }
+
+    private enum LocalRunTarget: Sendable {
+        case todo(TodoItem)
+        case scheduled(MonitoredTask)
+
+        var scheduledTask: MonitoredTask? {
+            if case .scheduled(let task) = self { return task }
+            return nil
+        }
+    }
+
+    private func startLocalRun(_ target: LocalRunTarget, parent: RunEvent? = nil, confirmedRiskMessage: String? = nil) {
+        guard canPersistLocalRuns else {
+            if let parent { attemptingRetryEventIds.remove(parent.eventId) }
+            showInlineNotice(L10n.dispatchHistorySaveFailed(activeLanguage))
             return
         }
-        guard preservePendingHistory(beforeRetrying: task.taskKey, task: task) else { return }
+        let key: String
+        let title: String
+        let text: String
+        let agent: String
+        let identity: String
+        switch target {
+        case .todo(let item):
+            (key, title, text, agent) = (
+                item.todoKey, item.project, TodoMarkdownParser.stripSourceSuffix(item.text),
+                item.sources.last?.agent ?? "antigravity"
+            )
+            identity = TodoMarkdownParser.retryIdentity(item)
+        case .scheduled(let task):
+            (key, title, text, agent) = (task.taskKey, task.displayName, task.displayName, task.source.rawValue)
+            identity = ""
+        }
         let now = Int64(Date().timeIntervalSince1970)
-        let logDir = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library/Application Support/TodoNotch/dispatch-logs")
         let placeholder = TodoDispatchRecord(
-            todoKey: task.taskKey,
-            dispatchId: UUID().uuidString.lowercased(),
-            project: task.displayName,
-            todoText: task.displayName,
-            agent: task.source.rawValue,
-            sessionId: "",
-            cwd: "",
-            status: .running,
-            summary: "",
-            dispatchedAt: now,
-            updatedAt: now,
-            pid: 0
+            todoKey: key, dispatchId: UUID().uuidString.lowercased(), project: title, todoText: text,
+            agent: agent, sessionId: "", cwd: "", status: .running, dispatchedAt: now, updatedAt: now,
+            todoIdentity: identity
         )
-        dispatchesByKey[task.taskKey] = placeholder
-        store.upsertTodoDispatch(placeholder)
-        recomputeRobot()
+        let store = self.store
+        let discovery = self.discovery
+        let runner = dispatchRunner
+        let path = todoMarkdownPath
+        let vault = config.vaultPath
+        let logDir = discovery.homeDir.appendingPathComponent("Library/Application Support/TodoNotch/dispatch-logs")
+        let lang = activeLanguage
+        let eventKey = target.scheduledTask == nil ? "dispatch:\(key)" : key
 
-        dispatchRunner.dispatchScheduledTask(
-            task: task,
-            logDir: logDir,
-            dispatchId: placeholder.dispatchId,
-            requireDesktopSession: true,
-            onStarted: { [weak self] startedRec in
-                Task { @MainActor [weak self] in
-                    guard let self else { return }
-                    guard let current = self.dispatchesByKey[startedRec.todoKey],
-                          current.dispatchId == startedRec.dispatchId, current.status == .running else { return }
-                    if !startedRec.summary.isEmpty, self.stoppingKeys.remove(startedRec.todoKey) != nil {
-                        self.showInlineNotice(L10n.stopFailedNotice(self.activeLanguage) + " " + startedRec.summary)
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            var checkedTarget: LocalRunTarget?
+            let request = LocalAdmitRequest(
+                placeholder: placeholder, taskKey: eventKey, parentEventId: parent?.eventId,
+                confirmedRiskMessage: confirmedRiskMessage, lang: lang,
+                hasUnconfirmedReceipt: { record in
+                    record.agent == "antigravity" && TodoDispatchRunner.readBridgeResult(
+                        bridgeDir: TodoDispatchRunner.defaultBridgeDir(homeDir: discovery.homeDir), dispatchId: record.dispatchId
+                    )?.terminalFailure == .pendingConfirmation
+                },
+                matchesOriginalTarget: { current in
+                    if parent != nil, case .todo(let item) = checkedTarget {
+                        return TodoMarkdownParser.isOriginalTodo(item, dispatch: current)
                     }
-                    self.store.upsertTodoDispatch(startedRec)
-                    self.dispatchesByKey[startedRec.todoKey] = startedRec
-                    self.recomputeRobot()
+                    return true
                 }
-            },
-            onCompleted: { [weak self] finishedRec in
-                Task { @MainActor [weak self] in
-                    guard let self else { return }
-                    guard self.dispatchesByKey[finishedRec.todoKey]?.dispatchId == finishedRec.dispatchId else { return }
-                    self.stoppingKeys.remove(finishedRec.todoKey)
-                    if finishedRec.status == .stopped {
-                        var stoppedRec = finishedRec
-                        stoppedRec.status = .stopped
-                        stoppedRec.pid = 0
-                        if stoppedRec.summary.isEmpty || stoppedRec.summary == "已手动停止" {
-                            stoppedRec.summary = L10n.taskStoppedSummary(self.activeLanguage)
-                        }
-                        self.store.upsertTodoDispatch(stoppedRec)
-                        self.dispatchesByKey[stoppedRec.todoKey] = stoppedRec
-                        self.store.appendAudit(
-                            action: "dispatch_stop",
-                            target: task.taskKey,
-                            result: "stopped",
-                            detail: stoppedRec.dispatchId
-                        )
-                        self.loadTaskConversationTurnsAsync(for: task, dispatch: stoppedRec)
-                        self.recordDispatchRun(stoppedRec, task: task)
-                        self.recomputeRobot()
-                        return
-                    }
-                    guard self.saveDispatchCompletion(finishedRec, task: task) else { return }
-                    self.store.appendAudit(
-                        action: "task_dispatch",
-                        target: task.taskKey,
-                        result: finishedRec.status.rawValue,
-                        detail: finishedRec.summary
-                    )
-                    self.loadTaskConversationTurnsAsync(for: task, dispatch: finishedRec)
-
-                    self.recordDispatchRun(finishedRec, task: task)
-                    self.recomputeRobot()
+            ) {
+                switch target {
+                case .todo(let selection):
+                    guard let markdown = try? String(contentsOfFile: path, encoding: .utf8),
+                          let item = TodoMarkdownParser.currentOpenTodo(in: markdown, todoKey: key, selection: parent == nil ? selection : nil)
+                    else { return (false, false, false) }
+                    let resolved = TodoTargetResolver.resolve(item: item, vaultPath: vault, homeDir: discovery.homeDir)
+                    checkedTarget = .todo(item)
+                    return (true, discovery.conversationIsInFlight(resolved), false)
+                case .scheduled(let task):
+                    guard let source = discovery.scheduledTaskForAdmission(task) else { return (false, false, false) }
+                    checkedTarget = .scheduled(source.task)
+                    let readable = TodoDispatchRunner.extractScheduledTaskSpec(
+                        task: source.task, homeDir: discovery.homeDir
+                    ) != nil
+                    return (readable, source.busy, source.task.sourceStatus == "active")
                 }
             }
+            let onStarted: @Sendable (TodoDispatchRecord) -> Void = { [weak self] record in
+                Task { @MainActor [weak self] in self?.receiveStarted(record) }
+            }
+            let outcome = LocalRunCoordinator.begin(store: store, request: request,
+                                                    todoPath: target.scheduledTask == nil ? path : nil) {
+                guard let checkedTarget else { return false }
+                let onCompleted: @Sendable (TodoDispatchRecord) -> Void = { [weak self] record in
+                    Task { @MainActor [weak self] in
+                        self?.receiveCompletion(record, for: checkedTarget)
+                    }
+                }
+                switch checkedTarget {
+                case .todo(let item):
+                    return runner.dispatch(
+                        item: item, vaultPath: vault, logDir: logDir, dispatchId: placeholder.dispatchId,
+                        requireDesktopSession: true, onStarted: onStarted, onCompleted: onCompleted
+                    )
+                case .scheduled(let task):
+                    return runner.dispatchScheduledTask(
+                        task: task, logDir: logDir, homeDir: discovery.homeDir, dispatchId: placeholder.dispatchId,
+                        requireDesktopSession: true, onStarted: onStarted, onCompleted: onCompleted
+                    )
+                }
+            }
+            Task { @MainActor [weak self] in
+                self?.noteAdmit(outcome, taskKey: key, parentEventId: parent?.eventId)
+            }
+        }
+    }
+
+    private func receiveStarted(_ record: TodoDispatchRecord, stopRequestId: String? = nil) {
+        let stamp = UUID()
+        pendingStartReceipts[record.todoKey] = stamp
+        let token = stopRequestId ?? (record.stopRequestId.isEmpty ? nil : record.stopRequestId)
+        saveStarted(record, stopRequestId: token, stamp: stamp, attempt: 0)
+    }
+
+    private func saveStarted(_ record: TodoDispatchRecord, stopRequestId: String?, stamp: UUID, attempt: Int) {
+        let key = record.todoKey
+        guard pendingStartReceipts[key] == stamp else { return }
+        let stopRejected = !record.summary.isEmpty
+        if store.updateRunningDispatch(record, stopRejected: stopRejected, stopRequestId: stopRequestId),
+           let saved = store.getTodoDispatch(todoKey: key), saved.dispatchId == record.dispatchId {
+            pendingStartReceipts.removeValue(forKey: key)
+            dispatchesByKey[key] = saved
+            if stopRejected {
+                stoppingKeys.remove(key)
+                showInlineNotice(L10n.stopFailedNotice(activeLanguage))
+            }
+            recomputeRobot()
+            return
+        }
+        guard attempt < 3, let current = store.getTodoDispatch(todoKey: key),
+              current.dispatchId == record.dispatchId, current.status == .running || current.status == .stopping else {
+            pendingStartReceipts.removeValue(forKey: key)
+            return
+        }
+        Task { [weak self] in
+            try? await Task.sleep(for: .seconds(1 << attempt))
+            self?.saveStarted(record, stopRequestId: stopRequestId, stamp: stamp, attempt: attempt + 1)
+        }
+    }
+
+    private func receiveCompletion(_ record: TodoDispatchRecord, for target: LocalRunTarget) {
+        var finished = record
+        if finished.status == .stopped {
+            finished.summary = L10n.taskStoppedSummary(activeLanguage)
+        }
+        guard commitTerminal(finished, task: target.scheduledTask) else { return }
+        store.appendAudit(
+            action: finished.status == .stopped ? "dispatch_stop" : "local_dispatch",
+            target: finished.dispatchId, result: finished.status.rawValue, detail: finished.failureCode
         )
+        switch target {
+        case .todo(let item):
+            if expandedTodoKey == item.todoKey {
+                loadConversationTurnsAsync(for: item, dispatch: finished)
+            }
+        case .scheduled(let task):
+            loadTaskConversationTurnsAsync(for: task, dispatch: finished)
+        }
     }
 
     private func dispatchRunEvent(_ record: TodoDispatchRecord, task: MonitoredTask?) -> RunEvent? {
@@ -975,7 +992,7 @@ final class AppViewModel: ObservableObject {
         case .needsAttention: runStatus = .attention
         case .failed: runStatus = .error
         case .stopped: runStatus = .stopped
-        case .running: return nil
+        case .running, .stopping: return nil
         }
         let isScheduled = task != nil || record.todoKey.hasPrefix("\(record.agent):")
         return RunEvent(
@@ -984,44 +1001,172 @@ final class AppViewModel: ObservableObject {
             taskName: task?.displayName ?? (isScheduled ? record.project : "[\(record.project)] \(L10n.speakerAgent(record.agent))"),
             source: task?.source ?? TaskSource(rawValue: record.agent) ?? .custom,
             status: runStatus,
-            summary: L10n.dispatchDoneSummary(record.status, summary: record.summary, lang: activeLanguage),
+            summary: LocalFailureCode(rawValue: record.failureCode).map { LocalFailureCatalog.sentence($0, lang: activeLanguage) }
+                ?? L10n.dispatchDoneSummary(record.status, summary: record.summary, lang: activeLanguage),
             artifactPath: record.transcriptPath,
             logPath: record.logPath,
-            isRead: runStatus == .stopped || record.summary == TodoDispatchRunner.unconfirmedAntigravitySummary,
+            isRead: runStatus == .stopped
+                || record.failureCode == LocalFailureCode.pendingConfirmation.rawValue,
             occurredAt: record.updatedAt,
-            createdAt: Int64(Date().timeIntervalSince1970)
+            createdAt: Int64(Date().timeIntervalSince1970),
+            failureCode: record.failureCode.isEmpty ? nil : record.failureCode,
+            failureDetail: record.failureDetail.isEmpty ? nil : record.failureDetail,
+            retryOfEventId: record.parentEventId.isEmpty ? nil : record.parentEventId
         )
     }
 
-    private func preservePendingHistory(beforeRetrying key: String, task: MonitoredTask? = nil) -> Bool {
-        guard let previous = dispatchesByKey[key], previous.agent == "antigravity",
-              previous.summary == TodoDispatchRunner.unconfirmedAntigravitySummary else { return true }
-        guard let event = dispatchRunEvent(previous, task: task),
-              store.saveAntigravityDispatchAndHistory(previous, event: event) else {
+    /// A failed write can retry the local receipt, never the runner.
+    @discardableResult
+    private func commitTerminal(_ record: TodoDispatchRecord, task: MonitoredTask? = nil, attempt: Int = 0) -> Bool {
+        guard let event = dispatchRunEvent(record, task: task) else { return false }
+        let isCurrent: Bool
+        let notify: Bool
+        switch store.finishDispatch(record, event: event) {
+        case .applied(let first):
+            isCurrent = true
+            notify = first
+            if let saved = store.getTodoDispatch(todoKey: record.todoKey), saved.dispatchId == record.dispatchId {
+                dispatchesByKey[record.todoKey] = saved
+                stoppingKeys.remove(record.todoKey)
+            }
+        case .historyOnly(let first):
+            isCurrent = false
+            notify = first
+        case .unchanged:
+            return false
+        case .failed:
             showInlineNotice(L10n.dispatchHistorySaveFailed(activeLanguage))
+            if attempt < 3 {
+                Task { [weak self] in
+                    try? await Task.sleep(for: .seconds(1 << attempt))
+                    self?.commitTerminal(record, task: task, attempt: attempt + 1)
+                }
+            }
+            return false
+        }
+        refreshDispatchHistory()
+        if notify, let saved = store.event(eventId: event.eventId) {
+            presentNotification(saved)
+        }
+        return isCurrent
+    }
+
+    private func refreshDispatchHistory() {
+        events = store.listEvents(limit: 80)
+        rebuildWeekEventsCache()
+        recomputeRobot()
+    }
+
+    private func presentNotification(_ ev: RunEvent) {
+        let taskLevel = tasks.first(where: { $0.taskKey == ev.taskKey })?.notifyLevel ?? .normal
+        let action = NotificationPolicy.decide(eventStatus: ev.status, taskLevel: taskLevel, isDND: isDNDActiveNow())
+        switch action {
+        case .silentOnly:
+            break
+        case .lightToast:
+            recentSuccessUntil = Date().addingTimeInterval(5.5)
+            recomputeRobot()
+            triggerLightToast(
+                title: L10n.displayTaskName(ev.taskName, source: ev.source, lang: activeLanguage),
+                summary: L10n.displayEventSummary(ev.summary, status: ev.status, lang: activeLanguage)
+            )
+        case .fullPopup(let pushExternal):
+            onRequestShowMainPopup?()
+            if pushExternal {
+                let lang = activeLanguage
+                Task.detached { [pushDispatcher] in
+                    await pushDispatcher.dispatch(event: ev, lang: lang)
+                }
+            }
+        }
+    }
+
+    private func noteAdmit(_ outcome: LocalAdmitResult, taskKey: String, parentEventId: String?) {
+        if let parentEventId { attemptingRetryEventIds.remove(parentEventId) }
+        switch outcome {
+        case .admitted:
+            break
+        case .alreadyRunning:
+            showInlineNotice(RetryNotices.alreadyRunning(activeLanguage))
+        case .runnerRejected:
+            showInlineNotice(LocalFailureCatalog.sentence(.rejected, lang: activeLanguage))
+        case .stale:
+            showInlineNotice(RetryNotices.stale(activeLanguage))
+        case .needsRiskConfirm(let message):
+            if let parentEventId { retryConfirm = RetryConfirmState(eventId: parentEventId, message: message) }
+            return
+        case .blocked(.externalBusy):
+            showInlineNotice(RetryNotices.alreadyRunning(activeLanguage))
+        case .blocked(.pendingConfirmation):
+            showInlineNotice(LocalFailureCatalog.sentence(.pendingConfirmation, lang: activeLanguage))
+        case .blocked:
+            showInlineNotice(L10n.retryTargetUnavailable(activeLanguage))
+        case .rejected:
+            showInlineNotice(L10n.dispatchHistorySaveFailed(activeLanguage))
+        }
+        dispatchesByKey[taskKey] = store.getTodoDispatch(todoKey: taskKey)
+        refreshDispatchHistory()
+    }
+
+    func event(eventId: String) -> RunEvent? {
+        events.first(where: { $0.eventId == eventId }) ?? store.event(eventId: eventId)
+    }
+
+    func failureReason(for event: RunEvent) -> String? {
+        FailurePresentation.sentence(for: event, local: store.isLocalDispatchEvent(event), lang: activeLanguage)
+    }
+
+    func liveDispatch(for event: RunEvent) -> TodoDispatchRecord? {
+        let key = event.taskKey.hasPrefix("dispatch:") ? String(event.taskKey.dropFirst("dispatch:".count)) : event.taskKey
+        return dispatchesByKey[key]
+    }
+
+    func canRetry(_ event: RunEvent) -> Bool {
+        event.status == .error && event.retryDispatchId == nil && !RetryRules.isUnconfirmed(event)
+            && store.isLocalDispatchEvent(event) && retryTarget(for: event) != nil
+    }
+
+    func retryFailedEvent(_ event: RunEvent, confirmedRiskMessage: String? = nil) {
+        guard retryConfirm == nil, !attemptingRetryEventIds.contains(event.eventId) else { return }
+        guard let target = retryTarget(for: event) else {
+            showInlineNotice(L10n.retryTargetUnavailable(activeLanguage))
+            return
+        }
+        attemptingRetryEventIds.insert(event.eventId)
+        startLocalRun(target, parent: event, confirmedRiskMessage: confirmedRiskMessage)
+    }
+
+    func confirmPendingRetry() {
+        guard let pending = retryConfirm else { return }
+        retryConfirm = nil
+        guard let event = store.event(eventId: pending.eventId) else {
+            showInlineNotice(RetryNotices.stale(activeLanguage))
+            return
+        }
+        retryFailedEvent(event, confirmedRiskMessage: pending.message)
+    }
+
+    func cancelPendingRetry() { retryConfirm = nil }
+
+    /// Both keyboard entry points dismiss only the topmost layer.
+    func dismissOverlayLayer() -> Bool {
+        if retryConfirm != nil {
+            cancelPendingRetry()
+        } else if openSettingsDropdownID != nil {
+            openSettingsDropdownID = nil
+        } else {
             return false
         }
         return true
     }
 
-    private func saveDispatchCompletion(_ record: TodoDispatchRecord, task: MonitoredTask? = nil) -> Bool {
-        if record.summary == TodoDispatchRunner.unconfirmedAntigravitySummary {
-            guard let event = dispatchRunEvent(record, task: task),
-                  store.saveAntigravityDispatchAndHistory(record, event: event) else { return false }
-        } else {
-            store.upsertTodoDispatch(record)
+    private func retryTarget(for event: RunEvent) -> LocalRunTarget? {
+        if event.taskKey.hasPrefix("dispatch:") {
+            let key = String(event.taskKey.dropFirst("dispatch:".count))
+            let matches = (personalTodosOpen + projectTodosOpen).filter { $0.todoKey == key }
+            return matches.count == 1 ? .todo(matches[0]) : nil
         }
-        dispatchesByKey[record.todoKey] = record
-        return true
-    }
-
-    private func recordDispatchRun(_ record: TodoDispatchRecord, task: MonitoredTask? = nil) {
-        guard let event = dispatchRunEvent(record, task: task) else { return }
-        if record.summary != TodoDispatchRunner.unconfirmedAntigravitySummary {
-            ingestEvent(event, suppressPopup: false)
-        }
-        events = store.listEvents(limit: 80)
-        rebuildWeekEventsCache()
+        return tasks.first(where: { $0.taskKey == event.taskKey && canRunScheduledTask($0) }).map(LocalRunTarget.scheduled)
     }
 
     func canStopDispatchDirectly(_ dispatch: TodoDispatchRecord?) -> Bool {
@@ -1030,7 +1175,9 @@ final class AppViewModel: ObservableObject {
             return true
         }
         return dispatch.agent == "antigravity" && dispatch.pid == 0
-            && TodoDispatchRunner.canStopAntigravityBridgeDispatch(dispatchId: dispatch.dispatchId)
+            && TodoDispatchRunner.canStopAntigravityBridgeDispatch(
+                dispatchId: dispatch.dispatchId, bridgeDir: TodoDispatchRunner.defaultBridgeDir(homeDir: discovery.homeDir)
+            )
     }
 
     func stopDispatch(forKey key: String) {
@@ -1041,17 +1188,33 @@ final class AppViewModel: ObservableObject {
             showInlineNotice(L10n.stopFailedNotice(activeLanguage))
             return
         }
+        let stopId = rec.agent == "antigravity" ? UUID().uuidString.lowercased() : nil
+        guard store.markDispatchStopping(todoKey: key, dispatchId: rec.dispatchId, stopRequestId: stopId) else {
+            showInlineNotice(L10n.stopFailedNotice(activeLanguage))
+            return
+        }
+        var stopping = rec
+        stopping.status = .stopping
+        stopping.stopRequestId = stopId ?? ""
+        dispatchesByKey[key] = stopping
         stoppingKeys.insert(key)
 
-        if dispatchRunner.cancel(recordKey: key, dispatchId: rec.dispatchId) {
+        if dispatchRunner.cancel(recordKey: key, dispatchId: rec.dispatchId, stopRequestId: stopId) {
             return
         }
         if rec.agent == "antigravity",
-           let requestId = TodoDispatchRunner.requestAntigravityBridgeStop(dispatchId: rec.dispatchId) {
-            bridgeStopRequests[key] = requestId
+           TodoDispatchRunner.requestAntigravityBridgeStop(
+               dispatchId: rec.dispatchId, bridgeDir: TodoDispatchRunner.defaultBridgeDir(homeDir: discovery.homeDir),
+               requestId: stopId
+           ) != nil {
             return
         }
         stoppingKeys.remove(key)
+        if store.revertDispatchStopping(todoKey: key, dispatchId: rec.dispatchId) {
+            var running = rec
+            running.status = .running
+            dispatchesByKey[key] = running
+        }
         showInlineNotice(L10n.stopFailedNotice(activeLanguage))
     }
 
@@ -1074,212 +1237,170 @@ final class AppViewModel: ObservableObject {
         }
     }
 
-    private nonisolated static func antigravityTranscriptPath(_ conversationId: String) -> String? {
+    private nonisolated static func antigravityTranscriptPath(_ conversationId: String, home: URL) -> String? {
         guard UUID(uuidString: conversationId) != nil else { return nil }
-        return FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent(".gemini/antigravity/brain/\(conversationId)/.system_generated/logs/transcript.jsonl").path
+        return home.appendingPathComponent(".gemini/antigravity/brain/\(conversationId)/.system_generated/logs/transcript.jsonl").path
     }
 
     private nonisolated static func bridgeRunOutcome(
         _ result: TodoDispatchRunner.BridgeResult, transcriptPath: String, lang: AppLanguage
-    ) -> (status: TodoDispatchStatus, historyStatus: RunStatus, summary: String)? {
+    ) -> (status: TodoDispatchStatus, summary: String, failure: LocalFailureCode?)? {
         switch result.status {
         case "stopped":
-            return (.stopped, .stopped, L10n.taskStoppedSummary(lang))
-        case "failed":
-            return (.failed, .error, result.error.isEmpty ? "Antigravity Desktop failed" : result.error)
+            return (.stopped, L10n.taskStoppedSummary(lang), nil)
+        case "failed", "unconfirmed":
+            guard let failure = result.terminalFailure else { return nil }
+            return (failure == .pendingConfirmation ? .needsAttention : .failed, "", failure)
         case "completed":
             let completion = TodoDispatchRunner.antigravityCompletion(result, transcriptPath: transcriptPath)
-            return (completion.status, completion.status == .completed ? .success : .attention, completion.summary)
+            if completion.summary == TodoDispatchRunner.missingAntigravityReplySummary {
+                return (.needsAttention, "", .pendingConfirmation)
+            }
+            return (completion.status, completion.summary, completion.status == .needsAttention ? .awaitingUser : nil)
         default: return nil
         }
     }
 
     func reconcileDispatchesAsync() {
-        let candidates = dispatchesByKey.values.filter { $0.status == .running || $0.status == .needsAttention }
         let store = self.store
-        let vault = config.vaultPath
         let runner = dispatchRunner
-        let langSnapshot = activeLanguage
-        let itemsByKey = Dictionary((personalTodosOpen + projectTodosOpen).map { ($0.todoKey, $0) }, uniquingKeysWith: { first, _ in first })
-
+        let lang = activeLanguage
+        let home = discovery.homeDir
+        let bridgeDir = TodoDispatchRunner.defaultBridgeDir(homeDir: home)
         DispatchQueue.global(qos: .utility).async { [weak self] in
-            let trackedDispatches = Set(candidates.map(\.dispatchId))
+            let candidates = store.listTodoDispatches().filter {
+                $0.status == .running || $0.status == .stopping || $0.status == .needsAttention
+                    || RetryRules.isUnconfirmed($0)
+            }
+            let tracked = Set(candidates.map(\.dispatchId))
+            let now = Int64(Date().timeIntervalSince1970)
+            var updates: [TodoDispatchRecord] = []
+            var recoveredStarts: [TodoDispatchRecord] = []
+            var resumedRuns: [(TodoDispatchRecord, String?)] = []
+            var stopRejected: [(TodoDispatchRecord, String)] = []
             let historicalRepairs = store.listUnconfirmedAntigravityHistory().compactMap { event -> RunEvent? in
-                let dispatchId = String(event.eventId.dropFirst("dispatch:".count))
-                guard !trackedDispatches.contains(dispatchId),
-                      UUID(uuidString: dispatchId) != nil,
-                      let result = TodoDispatchRunner.readBridgeResult(dispatchId: dispatchId) else { return nil }
-                let path = Self.antigravityTranscriptPath(result.conversationId) ?? event.artifactPath
-                guard let outcome = Self.bridgeRunOutcome(result, transcriptPath: path, lang: langSnapshot) else { return nil }
+                guard let id = RetryRules.dispatchId(for: event), !tracked.contains(id),
+                      let receipt = TodoDispatchRunner.readBridgeResult(bridgeDir: bridgeDir, dispatchId: id) else { return nil }
+                let path = Self.antigravityTranscriptPath(receipt.conversationId, home: home) ?? event.artifactPath
+                guard let outcome = Self.bridgeRunOutcome(receipt, transcriptPath: path, lang: lang),
+                      outcome.failure != .pendingConfirmation else { return nil }
+                let status: RunStatus = outcome.status == .stopped ? .stopped :
+                    (outcome.status == .failed ? .error : outcome.status == .needsAttention ? .attention : .success)
                 return RunEvent(
                     eventId: event.eventId, taskKey: event.taskKey, taskName: event.taskName, source: event.source,
-                    status: outcome.historyStatus, summary: outcome.summary, artifactPath: path, logPath: event.logPath,
-                    occurredAt: result.updatedAt ?? event.occurredAt
+                    status: status,
+                    summary: outcome.failure.map { LocalFailureCatalog.sentence($0, lang: lang) } ?? outcome.summary,
+                    artifactPath: path, logPath: event.logPath, occurredAt: receipt.updatedAt ?? now,
+                    failureCode: outcome.failure?.rawValue
                 )
             }
-
-            var updates: [TodoDispatchRecord] = []
-            var resolvedBridgeRuns: Set<String> = []
-            var bridgeStopErrors: [String: (requestId: String, message: String)] = [:]
-            for var rec in candidates {
-                let mtime = ConversationTracker.fileMtime(rec.transcriptPath)
-                let waitingForBridge = rec.agent == "antigravity"
-                    && rec.summary == TodoDispatchRunner.unconfirmedAntigravitySummary
-                if rec.status == .running || waitingForBridge {
-                    if runner.isActive(recordKey: rec.todoKey, dispatchId: rec.dispatchId) {
+            for var record in candidates {
+                guard !runner.isActive(recordKey: record.todoKey, dispatchId: record.dispatchId) else { continue }
+                let pending = RetryRules.isUnconfirmed(record)
+                if record.agent == "antigravity",
+                   record.status != .needsAttention || pending,
+                   let receipt = TodoDispatchRunner.readBridgeResult(bridgeDir: bridgeDir, dispatchId: record.dispatchId) {
+                    if let path = Self.antigravityTranscriptPath(receipt.conversationId, home: home) {
+                        record.sessionId = receipt.conversationId
+                        record.transcriptPath = path
+                    }
+                    if let outcome = Self.bridgeRunOutcome(receipt, transcriptPath: record.transcriptPath, lang: lang) {
+                        record.status = outcome.status
+                        record.summary = outcome.summary
+                        record.failureCode = ""
+                        record.failureDetail = ""
+                        record.executionStarted = record.executionStarted || receipt.executionStarted
+                        if let failure = outcome.failure { record = record.recordingFailure(failure) }
+                        if outcome.failure == .awaitingUser, let evidence = receipt.replyEvidence,
+                           let offset = Int64(exactly: evidence.offset), offset <= Int64.max - Int64(evidence.length) {
+                            record.waitingReplyOffset = offset + Int64(evidence.length)
+                        }
+                        record.updatedAt = max(record.dispatchedAt, receipt.updatedAt ?? now)
+                        record.lastTranscriptMtime = ConversationTracker.fileMtime(record.transcriptPath)
+                        record.pid = 0
+                        updates.append(record)
                         continue
                     }
-                    if rec.pid == 0, rec.agent == "antigravity",
-                       let bridgeRes = TodoDispatchRunner.readBridgeResult(dispatchId: rec.dispatchId) {
-                        if let path = Self.antigravityTranscriptPath(bridgeRes.conversationId) {
-                            rec.sessionId = bridgeRes.conversationId
-                            rec.transcriptPath = path
-                        }
-                        if let outcome = Self.bridgeRunOutcome(bridgeRes, transcriptPath: rec.transcriptPath, lang: langSnapshot) {
-                            rec.status = outcome.status
-                            rec.summary = outcome.summary
-                            rec.lastTranscriptMtime = ConversationTracker.fileMtime(rec.transcriptPath)
-                            rec.pid = 0
-                            rec.updatedAt = max(rec.dispatchedAt, bridgeRes.updatedAt ?? Int64(Date().timeIntervalSince1970))
-                            resolvedBridgeRuns.insert(rec.dispatchId)
-                            updates.append(rec)
-                            continue
-                        }
-                        if ["starting", "running"].contains(bridgeRes.status) {
-                            let owned = TodoDispatchRunner.canStopAntigravityBridgeDispatch(dispatchId: rec.dispatchId)
-                            let legacyActive = bridgeRes.bridgeInstance.isEmpty && TodoDispatchRunner.isLegacyAntigravityBridgeHealthy()
-                                && Int64(Date().timeIntervalSince1970) - rec.dispatchedAt < 1800
-                            if owned || legacyActive {
-                                rec.status = .running
-                                if owned, !bridgeRes.stopRequestId.isEmpty, !bridgeRes.error.isEmpty {
-                                    bridgeStopErrors[rec.todoKey] = (bridgeRes.stopRequestId, bridgeRes.error)
-                                }
-                                updates.append(rec)
-                                continue
-                            }
-                            rec.status = .needsAttention
-                            rec.summary = TodoDispatchRunner.unconfirmedAntigravitySummary
-                            rec.lastTranscriptMtime = mtime
-                            resolvedBridgeRuns.insert(rec.dispatchId)
-                            updates.append(rec)
-                            continue
-                        }
-                    }
-
-                    if rec.agent == "antigravity", rec.pid == 0 {
-                        if !waitingForBridge, Int64(Date().timeIntervalSince1970) - rec.updatedAt > 60 {
-                            rec.status = .needsAttention
-                            rec.summary = TodoDispatchRunner.unconfirmedAntigravitySummary
-                            rec.lastTranscriptMtime = mtime
-                            resolvedBridgeRuns.insert(rec.dispatchId)
-                            updates.append(rec)
-                        }
-                        continue
-                    }
-                    let alive = rec.pid > 0 && ConversationTracker.isProcessAlive(rec.pid)
-                    let staleNoPid = rec.pid == 0 && (Int64(Date().timeIntervalSince1970) - rec.updatedAt > 60)
-                    if staleNoPid && mtime <= rec.lastTranscriptMtime {
-                        rec.status = .failed
-                        if rec.summary.isEmpty {
-                            rec.summary = "Task process is no longer running"
-                        }
-                        rec.lastTranscriptMtime = mtime
-                        rec.pid = 0
-                        rec.updatedAt = Int64(Date().timeIntervalSince1970)
-                        updates.append(rec)
-                        continue
-                    }
-                    if (!alive && rec.pid > 0) || staleNoPid {
-                        let turns = ConversationTracker.readConversationTurns(
-                            agent: rec.agent,
-                            transcriptPath: rec.transcriptPath,
-                            excerptPath: "",
-                            logPath: rec.logPath,
-                            maxTurns: 6,
-                            fallbackPrompt: rec.todoText
-                        )
-                        let reply = turns.last(where: { $0.role == "assistant" })?.text ?? ""
-                        let hasPendingUser = turns.last?.role == "user"
-                        let nextStatus = ConversationTracker.evaluateCompletion(
-                            exitCode: 0,
-                            latestAssistantReply: reply,
-                            hasPendingUserTurn: hasPendingUser
-                        )
-                        rec.status = nextStatus
-                        if !reply.isEmpty {
-                            rec.summary = String(reply.replacingOccurrences(of: "\n", with: " ").prefix(240))
-                        }
-                        rec.lastTranscriptMtime = mtime
-                        rec.pid = 0
-                        rec.updatedAt = Int64(Date().timeIntervalSince1970)
-                        updates.append(rec)
-                    }
-                } else if rec.status == .needsAttention,
-                          rec.summary != TodoDispatchRunner.missingAntigravityReplySummary,
-                          mtime > rec.lastTranscriptMtime {
-                    let excerpt = itemsByKey[rec.todoKey].map { TodoTargetResolver.resolve(item: $0, vaultPath: vault).excerptPath } ?? ""
-                    let turns = ConversationTracker.readConversationTurns(
-                        agent: rec.agent,
-                        transcriptPath: rec.transcriptPath,
-                        excerptPath: excerpt,
-                        logPath: rec.logPath,
-                        maxTurns: 6
+                    let currentOwner = TodoDispatchRunner.isAntigravityBridgeHealthy(
+                        bridgeDir: bridgeDir, now: now, expectedInstance: receipt.bridgeInstance
                     )
-                    if let reply = turns.last(where: { $0.role == "assistant" })?.text,
-                       turns.last?.role == "assistant" {
-                        let nextStatus = ConversationTracker.evaluateCompletion(
-                            exitCode: nil,
-                            latestAssistantReply: reply,
-                            hasPendingUserTurn: false
-                        )
-                        rec.status = nextStatus
-                        rec.summary = String(reply.replacingOccurrences(of: "\n", with: " ").prefix(240))
-                        rec.lastTranscriptMtime = mtime
-                        rec.updatedAt = Int64(Date().timeIntervalSince1970)
-                        updates.append(rec)
+                    if pending, currentOwner, receipt.status == "running" {
+                        record.updatedAt = now
+                        record.lastTranscriptMtime = ConversationTracker.fileMtime(record.transcriptPath)
+                        record.executionStarted = true
+                        resumedRuns.append((record, receipt.error.isEmpty ? nil : receipt.stopRequestId))
+                        continue
+                    }
+                    if ["starting", "running"].contains(receipt.status),
+                       currentOwner || (receipt.bridgeInstance.isEmpty
+                           && TodoDispatchRunner.isLegacyAntigravityBridgeHealthy(bridgeDir: bridgeDir)
+                           && now - record.dispatchedAt < 1800) {
+                        let recoveredStart = receipt.status == "running" && !record.executionStarted
+                            && (record.status == .running || record.status == .stopping)
+                        if recoveredStart { record.executionStarted = true }
+                        if record.status == .stopping, !record.stopRequestId.isEmpty,
+                           receipt.stopRequestId == record.stopRequestId, !receipt.error.isEmpty {
+                            stopRejected.append((record, receipt.stopRequestId))
+                        } else if recoveredStart {
+                            record.summary = ""
+                            recoveredStarts.append(record)
+                        }
+                        continue
                     }
                 }
+                if !pending, record.status == .needsAttention, record.waitingReplyOffset == nil,
+                   let offset = ConversationTracker.legacyWaitingReplyOffset(for: record),
+                   store.saveWaitingReplyOffset(record, offset: offset) {
+                    record.waitingReplyOffset = offset
+                }
+                if !pending, let answered = record.recoveringUserReply(now: now) {
+                    updates.append(answered)
+                } else if let uncertain = record.recoveringOrphan(now: now, processIsAlive: ConversationTracker.isProcessAlive) {
+                    updates.append(uncertain)
+                }
             }
-            guard !updates.isEmpty || !historicalRepairs.isEmpty else { return }
+            let completedUpdates = updates
+            let confirmedStarts = recoveredStarts
+            let confirmedRuns = resumedRuns
+            let stoppedRejections = stopRejected
+            guard !completedUpdates.isEmpty || !confirmedStarts.isEmpty || !confirmedRuns.isEmpty
+                || !historicalRepairs.isEmpty || !stoppedRejections.isEmpty else { return }
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 var reloadHistory = false
                 for event in historicalRepairs {
-                    if self.store.repairUnconfirmedAntigravityHistory(event) { reloadHistory = true }
+                    if store.repairUnconfirmedAntigravityHistory(event) { reloadHistory = true }
                 }
-                for rec in updates {
-                    guard let current = self.dispatchesByKey[rec.todoKey],
-                          current.dispatchId == rec.dispatchId,
-                          current.status == .running || current.status == .needsAttention else { continue }
-                    if rec.status != .running {
-                        self.bridgeStopRequests.removeValue(forKey: rec.todoKey)
-                        self.stoppingKeys.remove(rec.todoKey)
-                    } else if let error = bridgeStopErrors[rec.todoKey],
-                              self.bridgeStopRequests[rec.todoKey] == error.requestId {
-                        self.bridgeStopRequests.removeValue(forKey: rec.todoKey)
-                        self.stoppingKeys.remove(rec.todoKey)
-                        self.showInlineNotice(L10n.stopFailedNotice(self.activeLanguage) + " " + error.message)
-                    }
-                    if resolvedBridgeRuns.contains(rec.dispatchId) {
-                        let task = self.tasks.first(where: { $0.taskKey == rec.todoKey })
-                        guard let event = self.dispatchRunEvent(rec, task: task),
-                              self.store.saveAntigravityDispatchAndHistory(rec, event: event) else { continue }
-                        reloadHistory = true
-                        if let task { self.loadTaskConversationTurnsAsync(for: task, dispatch: rec) }
+                for record in confirmedStarts {
+                    self.receiveStarted(record)
+                }
+                for (record, rejectedStopRequestId) in confirmedRuns {
+                    guard let restored = store.restoreUnconfirmedAntigravityRun(record, rejectedStopRequestId: rejectedStopRequestId)
+                    else { continue }
+                    self.dispatchesByKey[record.todoKey] = restored.record
+                    if restored.record.status == .stopping {
+                        self.stoppingKeys.insert(record.todoKey)
                     } else {
-                        self.store.upsertTodoDispatch(rec)
+                        self.stoppingKeys.remove(record.todoKey)
                     }
-                    self.dispatchesByKey[rec.todoKey] = rec
-                    if self.expandedTodoKey == rec.todoKey, let item = itemsByKey[rec.todoKey] {
-                        self.loadConversationTurnsAsync(for: item, dispatch: rec)
+                    if restored.stopRejected { self.showInlineNotice(L10n.stopFailedNotice(lang)) }
+                    reloadHistory = true
+                }
+                for (record, requestId) in stoppedRejections {
+                    var rejected = record
+                    rejected.summary = L10n.stopFailedNotice(lang)
+                    self.receiveStarted(rejected, stopRequestId: requestId)
+                }
+                for record in completedUpdates {
+                    let task = self.tasks.first(where: { $0.taskKey == record.todoKey })
+                    guard self.commitTerminal(record, task: task) else { continue }
+                    if let task { self.loadTaskConversationTurnsAsync(for: task, dispatch: record) }
+                    if self.expandedTodoKey == record.todoKey,
+                       let item = self.todos.first(where: { $0.todoKey == record.todoKey }) {
+                        self.loadConversationTurnsAsync(for: item, dispatch: record)
                     }
                 }
-                if reloadHistory {
-                    self.events = self.store.listEvents(limit: 80)
-                    self.rebuildWeekEventsCache()
-                }
-                self.recomputeRobot()
+                if reloadHistory { self.refreshDispatchHistory() }
             }
         }
     }
@@ -1371,40 +1492,40 @@ final class AppViewModel: ObservableObject {
         )
     }
 
-    var overdueTodosCount: Int {
-        let fmt = DateFormatter()
-        fmt.dateFormat = "yyyy-MM-dd"
-        let cutoffDate = Calendar.current.date(byAdding: .day, value: -2, to: Date()) ?? Date()
-        let cutoffStr = fmt.string(from: cutoffDate)
-        return (personalTodosOpen + projectTodosOpen).filter { item in
-            if let r = item.text.range(of: #"\d{4}-\d{2}-\d{2}"#, options: .regularExpression) {
-                return String(item.text[r]) <= cutoffStr
-            }
-            return false
-        }.count
-    }
-
     func recomputeRobot() {
         let unread = store.unreadCounts()
         let running = tasks.filter { $0.lastRunStatus == .running }.count
-            + dispatchesByKey.values.filter { $0.status == .running }.count
+            + dispatchesByKey.values.filter { $0.executionStarted && ($0.status == .running || $0.status == .stopping) }.count
         let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
-        robotPresentation = RobotStateMachine.compute(
+        let state = RobotStateMachine.compute(
             unreadErrors: unread[.error] ?? 0,
             unreadMissed: unread[.missed] ?? 0,
             unreadAttention: unread[.attention] ?? 0,
-            openPersonalTodos: personalTodosOpen.count,
-            overdueTodos: overdueTodosCount,
+            openTodos: openTodoCount,
             runningTasks: running,
             recentSuccessUntil: recentSuccessUntil,
             isDND: isDNDActiveNow(),
             reduceMotion: reduceMotion
         )
+        let uptime = ProcessInfo.processInfo.systemUptime
+        let (presentation, nextChangeAt) = robotCycle.update(state, uptime: uptime)
+        if robotPresentation != presentation { robotPresentation = presentation }
+        guard nextChangeAt != robotChangeDeadline else { return }
+        robotChangeTask?.cancel()
+        robotChangeDeadline = nextChangeAt
+        robotChangeTask = nextChangeAt.map { deadline in
+            Task { [weak self] in
+                try? await Task.sleep(for: .seconds(max(0, deadline - uptime)))
+                guard !Task.isCancelled, let self else { return }
+                self.robotChangeDeadline = nil
+                self.recomputeRobot()
+            }
+        }
     }
 
     func toggleFocusMode() {
         config.focusMode.toggle()
-        store.saveConfig(config)
+        store.setSetting("focus_mode", value: config.focusMode ? "1" : "0")
         recomputeRobot()
     }
 
@@ -1443,10 +1564,9 @@ final class AppViewModel: ObservableObject {
     }
 
     func retryPush(for event: RunEvent) {
-        let cfg = config
         let lang = activeLanguage
         Task {
-            await pushDispatcher.dispatch(event: event, config: cfg, lang: lang)
+            await pushDispatcher.resend(eventId: event.eventId, lang: lang)
             self.events = self.store.listEvents(limit: 80)
             self.rebuildWeekEventsCache()
         }
@@ -1524,43 +1644,61 @@ final class AppViewModel: ObservableObject {
         }
     }
 
-    func saveSettingsAndSecrets() {
+    @discardableResult
+    func saveSettingsAndSecrets(requireWebhookURL: Bool = false) -> Bool {
+        saveFeedbackWork?.cancel()
+        saveFeedbackActive = false
+        settingsErrorField = nil
         if config.dndEnabled, let err = DNDPolicy.validateRange(start: config.dndStart, end: config.dndEnd, lang: activeLanguage) {
             dndErrorMsg = err
-            settingsStatusMsg = ""
-            settingsStatusIsError = false
-            return
+            let endIsInvalid = DNDPolicy.parseMinutes(config.dndStart) != nil && DNDPolicy.parseMinutes(config.dndEnd) == nil
+            return settingsSaveFailed(err, field: endIsInvalid ? .dndEnd : .dndStart)
         }
         dndErrorMsg = ""
+        guard canPersistLocalRuns else { return settingsSaveFailed(L10n.settingsSaveFailed(activeLanguage)) }
 
-        if !webhookURLDraft.isEmpty {
-            guard ValidationHelpers.isValidWebhookURL(webhookURLDraft) else {
-                settingsStatusMsg = L10n.invalidWebhookNotice(activeLanguage)
-                settingsStatusIsError = true
-                return
+        let draft = webhookURLDraft
+        if requireWebhookURL || !draft.isEmpty {
+            let url = draft.isEmpty ? (store.loadWebhookURL(from: secrets) ?? "") : draft
+            guard !url.isEmpty else {
+                return settingsSaveFailed(L10n.webhookEnterURLFirst(activeLanguage), field: .webhookURL)
             }
-            do {
-                try secrets.saveSecret(webhookURLDraft, account: SecretAccount.webhookURL)
-                webhookURLDraft = ""
-            } catch let nsErr as NSError where nsErr.domain == "KeychainSecretStore" {
-                settingsStatusMsg = L10n.keychainWriteFailed(Int32(nsErr.code), activeLanguage)
-                settingsStatusIsError = true
-                return
-            } catch {
-                settingsStatusMsg = error.localizedDescription
-                settingsStatusIsError = true
-                return
+            guard ValidationHelpers.isValidWebhookURL(url) else {
+                return settingsSaveFailed(L10n.invalidWebhookNotice(activeLanguage), field: .webhookURL)
             }
         }
-        store.saveConfig(config)
+        let saved: Bool
+        do {
+            if draft.isEmpty {
+                saved = store.saveConfig(config)
+            } else {
+                saved = try store.saveConfig(config, webhookURL: draft, secrets: secrets)
+            }
+        } catch let nsErr as NSError where nsErr.domain == "KeychainSecretStore" {
+            return settingsSaveFailed(L10n.keychainWriteFailed(Int32(nsErr.code), activeLanguage), field: .webhookURL)
+        } catch {
+            return settingsSaveFailed(error.localizedDescription, field: .webhookURL)
+        }
+        guard saved else {
+            return settingsSaveFailed(L10n.settingsSaveFailed(activeLanguage))
+        }
+        webhookURLDraft = ""
         refreshSecretPreviews()
         loadTodosMarkdown()
-        health = discovery.readLmemoryHealth(configuredVault: config.vaultPath)
+        health = discovery.readLmemoryHealth(configuredVault: effectiveVaultPath)
         recomputeRobot()
         onScreenModeChanged?()
         settingsStatusMsg = L10n.settingsSavedNotice(activeLanguage)
         settingsStatusIsError = false
         triggerSaveButtonMorph()
+        return true
+    }
+
+    private func settingsSaveFailed(_ message: String, field: SettingsField? = nil) -> Bool {
+        settingsStatusMsg = message
+        settingsStatusIsError = true
+        settingsErrorField = field
+        return false
     }
 
     private func triggerSaveButtonMorph() {
@@ -1573,15 +1711,20 @@ final class AppViewModel: ObservableObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.8, execute: w)
     }
 
-    func testWebhookNow() {
-        saveSettingsAndSecrets()
-        guard !settingsStatusIsError else { return }
+    @discardableResult
+    func testWebhookNow(send: ((AppConfig, AppLanguage) async -> Result<String, Error>)? = nil) -> Bool {
+        guard saveSettingsAndSecrets(requireWebhookURL: true) else { return false }
         settingsStatusMsg = L10n.testingWebhookNotice(activeLanguage)
         settingsStatusIsError = false
         let cfg = config
         let lang = activeLanguage
         Task {
-            let res = await pushDispatcher.sendTestWebhook(config: cfg, lang: lang)
+            let res: Result<String, Error>
+            if let send {
+                res = await send(cfg, lang)
+            } else {
+                res = await pushDispatcher.sendTestWebhook(lang: lang)
+            }
             switch res {
             case .success(let m):
                 settingsStatusMsg = m
@@ -1591,10 +1734,11 @@ final class AppViewModel: ObservableObject {
                 settingsStatusIsError = true
             }
         }
+        return true
     }
 
     private func refreshSecretPreviews() {
-        if let raw = secrets.loadSecret(account: SecretAccount.webhookURL), !raw.isEmpty {
+        if let raw = store.loadWebhookURL(from: secrets), !raw.isEmpty {
             maskedWebhookPreview = ValidationHelpers.maskSecretURL(raw, lang: activeLanguage)
         } else {
             maskedWebhookPreview = ""
@@ -1604,7 +1748,7 @@ final class AppViewModel: ObservableObject {
     // MARK: - Onboarding & Lmemory Installer
 
     func prepareOnboarding() {
-        detectedEnv = installer.detectEnvironment(configuredVault: config.vaultPath)
+        detectedEnv = installer.detectEnvironment(configuredVault: effectiveVaultPath)
         if config.vaultPath.isEmpty, let v = detectedEnv?.existingVault {
             config.vaultPath = v
         }
@@ -1612,20 +1756,21 @@ final class AppViewModel: ObservableObject {
         showOnboarding = true
     }
 
-    func runOneClickDeploy() {
-        guard let env = detectedEnv else { return }
+    func runOneClickDeploy(perform: (@Sendable (LmemoryEnvironment, String, AppLanguage) -> [DeployAgentResult])? = nil) {
+        guard canPersistLocalRuns, let env = detectedEnv else { return }
         isDeploying = true
         let vault = config.vaultPath
-        let inst = installer
+        store.setSetting("vault_path", value: vault)
+        let deploy = perform ?? installer.deploy
         let lang = activeLanguage
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let res = inst.deploy(env: env, vaultPath: vault, lang: lang)
+            let res = deploy(env, vault, lang)
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.deployResults = res
                 self.isDeploying = false
                 self.config.onboardingDone = true
-                self.store.saveConfig(self.config)
+                self.store.setSetting("onboarding_done", value: "1")
                 self.runFullDiscovery(isInitialSeed: false)
             }
         }
@@ -1633,7 +1778,7 @@ final class AppViewModel: ObservableObject {
 
     func finishOnboarding() {
         config.onboardingDone = true
-        store.saveConfig(config)
+        store.setSetting("onboarding_done", value: "1")
         showOnboarding = false
     }
 }

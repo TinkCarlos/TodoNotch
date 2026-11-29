@@ -19,6 +19,10 @@
 
 | `20261127-todo-completion-polling` | 2026-11-27 12:00 +08:00 | 新增「未完成」列表每 5 分钟（及手动刷新）增量后台轮询与多 CLI 自动回退语义核验（`TodoCompletionPoller` + `AppViewModel` + `scan_todos.py` 防噪标记 + 中英轻提示），确认整条完全闭环后按 `todoKey` 安全写回 `每日待办.md` | `TodoCompletionPoller`、`AppViewModel`、`Localization`、`scan_todos.py`、`CoreTests` | 用户反馈部分待办实际已完成但面板仍显示未完成，需每 5 分钟自动核验并消项 | macOS arm64，`/Applications/TodoNotch.app`（`PID 55420`） | 5/5 定向单测与 `scan_todos.py --self-test` 通过；Release `TodoNotch.app`（`5.0M`）构建签名并重启实机验证，首轮拉起只读 `codex exec` 核验 16 条变更待办并落盘指纹（`app_settings.todo_poll_fingerprints`），复合未闭环条目零误标 |
 | `20261127-scan-codex-commentary` | 2026-11-27 13:47 +08:00 | 日常扫描补读 Codex 日志时排除进度消息，保留未回复状态 | F-BASE-01，`scan_todos.py` | 本地真实入口故障复查 | `59546bc` 加本地修复，macOS arm64 | 真实进度和最终答复样本通过，留存脱敏前后结果；未替换已安装应用 |
+| `20261127-failure-retry` | 2026-11-27 16:46 +08:00 | 记录本机失败重试、未确认恢复和桥接版本边界 | 派发、恢复、原生桥接 | TASK-TODONOTCH-RETRY-DEV | `cf39e17` 加本轮本地差异，macOS arm64 | 隔离构建与 41 项定向测试通过，桌面与真实送达待验 |
+| `20261127-blue-violet-ui` | 2026-11-27 18:08 +08:00 | 机器人共享轮换与三处脸部尺寸、设置滚动和 Esc 优先级 | 浮窗、双屏、辅助功能 | TodoNotch-UI-Impl · 蓝紫方案 | 本地 Release，macOS arm64 | 固定证书签名通过，桌面待验 |
+| `20261127-recovery` | 2026-11-27 18:35 +08:00 | 同派发恢复、已提交凭据选择和隔离实机启动 | 派发状态、设置持久化、真机验收 | TodoNotch-UI-Impl R9–R11 | 本地 macOS arm64 | 定向测试通过，真机待验 |
+| 20261129-todo-cross-session | 2026-11-29 16:18 +08:00 | 登记五分钟轮询、待办写入的共用锁和 09:00 接入方式 | 待办文件、定时扫描、验收入口 | 用户确认三项 A 规则 | macOS arm64，本地工作区 | 46 项 Swift 和 Python 自测通过，独立复查 PASS，签名安装与启动/手动轮询实测通过 |
 
 ---
 
@@ -26,10 +30,10 @@
 
 | 文档 | 固定路径 | 当前内部版本 |
 |---|---|---|
-| 接口与事件契约 | [docs/api.md](api.md) | `v1.2-no-smtp` |
-| 本地存储与数据模型 | [docs/database.md](database.md) | `v1.3-ui-i18n` |
-| 项目重大注意事项 | [docs/project-notes.md](project-notes.md) | `v1.3-ui-i18n` |
-| 现有功能与回归清单 | [docs/features-and-regressions.md](features-and-regressions.md) | `v1.3-ui-i18n` |
+| 接口与事件契约 | [docs/api.md](api.md) | `20261129-todo-cross-session` |
+| 本地存储与数据模型 | [docs/database.md](database.md) | `20261129-todo-cross-session` |
+| 项目重大注意事项 | [docs/project-notes.md](project-notes.md) | `20261129-todo-cross-session` |
+| 现有功能与回归清单 | [docs/features-and-regressions.md](features-and-regressions.md) | `20261129-todo-cross-session` |
 
 ---
 
@@ -38,7 +42,7 @@
 - **依赖方向**：`UI (SwiftUI / AppKit)` → `Application UseCases` → `Domain (Entities / StateMachine / Ports)` ← `Adapters (Watchers / Storage / Keychain / Push / LmemoryInstaller)`。Domain 层零 AppKit/SQLite/Network 依赖，可纯内存单元测试。
 - **核心数据所有者**：
   - 任务元数据与通知历史：`TodoNotch` 私有 SQLite（`~/Library/Application Support/TodoNotch/state.sqlite3`）。
-  - 跨项目待办清单：用户 Vault 内的 `05 时间日志/每日待办.md`（由扫描任务写入，应用仅在勾选复选框时做精确单行切换）。
+  - 跨项目待办清单：用户 Vault 内的 `05 时间日志/每日待办.md`（扫描任务和 TodoNotch 共同读写，应用合并精确的勾选、受管注记或新增项目行）。
   - 敏感凭据（SMTP 授权码、完整 Webhook URL）：**唯一权威存储为 macOS Keychain**（Service `com.libo.TodoNotch`），严禁写入 SQLite、JSON、plist 或日志。
 
 ---
@@ -49,7 +53,8 @@
 2. **只读打开外部 SQLite**：读取 `~/.codex/sqlite/codex.db` 必须使用 `SQLITE_OPEN_READONLY` + `busy_timeout=1000`，绝不写入或持长锁，避免阻塞 Codex 主进程。
 3. **Lmemory 改前备份与旧 Vault 保护**：一键部署 Lmemory 前必须备份目标配置文件；已有 Vault 必须幂等复用，严禁覆盖或清空；开源版严禁硬编码个人 Vault 路径。
 4. **物理刘海几何红线**：MacBook 内建刘海屏胶囊高度必须严格等于 `auxiliaryTopLeftArea.height`，`y = frame.maxY - notchHeight`（0px 下探），单侧耳翼不超过 `32pt`，避免遮挡右侧菜单栏图标；必须尊重 `NSWorkspace.shared.accessibilityDisplayShouldReduceMotion`。
-5. **不越权代跑定时任务**：首版严禁从本应用强制重跑外部 Agent 定时任务，防止重复发帖/投稿等不可逆外部副作用。
+5. **定时任务重试边界**：外部原生监控失败只读。本机派发失败的重试使用最新配置，检测正在运行或排队的外部调度，出现独立调度或既有副作用风险时先确认。
+6. **机器人及 Esc**：内建刘海左右各 30 pt，外接屏胶囊 86 pt。三处机器人由同一 ViewModel 提供相位，勿扰或系统减少动态效果时固定在对应主表情。Esc 优先关闭重试确认，其次关闭设置下拉，最后收起主浮窗。
 
 ---
 
@@ -62,7 +67,9 @@
   - 扫描脚本：`<repo-root>/scan_todos.py`（已内置于 `.app/Contents/Resources/scan_todos.py`）
   - 定时任务：`~/.gemini/config/sidecars/daily-todo-reminder/sidecar.json`
 - **扫描诊断**：用 `python3 scan_todos.py --out <临时目录>/scan.json` 从真实会话读取并导出，在检查 Codex 最后一轮时对照日志事件类型和导出的 `answer`。单独使用 `--out` 只写指定的输出文件。
+- **09:00 写入接入**：定时任务的写入步骤可使用 [每日待办锁定入口](api.md#每日待办盘中采证与写入)，生成候选前记录清单哈希。本机现有 Antigravity 09:00 指令仍直接写文件，需通过调度端更新才会共用锁。
 - **故障恢复**：应用日志写入 `~/Library/Logs/todo-notch.log`（脱敏）；若 SQLite 损坏，自动备份损坏库并重建空库（原有 Agent 定时任务与 `每日待办.md` 均不受损，重启后 10 秒内自动重新发现）。
+- **隔离桌面验收**：用签名包路径运行 `open -n <TodoNotch.app> --args --isolated-ui-check --popup`。该入口使用内存 SQLite、内存凭据与固定的临时 Vault，路径草稿不能切换实际读写目录。停止日常任务发现和推送，验收完成只退出该测试实例。原二进制回退仍读取首次版本化前的旧账号，回退运行前应核对推送地址。
 
 ## Agent 桌面集成
 
@@ -75,3 +82,6 @@
 
 - TodoNotch 失活后同步收起主浮窗，后台定位继续。主动关闭或改点另一任务会取消旧定位，辅助功能操作在按下侧边栏和结果行前检查取消状态。失败和缺权限使用无键盘焦点的屏幕顶部提示，权限提示提供辅助功能设置入口。
 - 桌面定位的 OSLog 和 SQLite 审计使用任务键摘要、来源、阶段及终态。详情地址、任务标题与对话内容保持在各自原始数据源。
+
+- 端上收到丢失或超时的回执时记录「待确认」，绝不靠 PID 消失断定失败。Codex 使用可归属本轮的原生终态，Antigravity 继续按本轮桥接回执恢复。数据库暂时不可用时保留原文件并阻止本机派发。
+- 安装包和桥接脚本属于两个实际运行入口。源代码改变后需分别校验应用版本和桥接回执协议。隔离验证不访问正常运行库，不连接真实 Agent 或 Webhook。

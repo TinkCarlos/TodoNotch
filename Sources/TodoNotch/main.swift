@@ -18,6 +18,10 @@ final class FloatingPanel: NSPanel {
     }
 
     override func sendEvent(_ event: NSEvent) {
+        if event.type == .keyDown, event.keyCode == 53, let onEscape {
+            if !event.isARepeat { onEscape() }
+            return
+        }
         if event.type == .leftMouseDown, let handler = onDirectLeftClick {
             handler()
             return
@@ -142,7 +146,7 @@ final class MultiScreenCoordinator {
                 earWidth: earWidth
             ) { [weak self] in
                 self?.toggleMainPanel(onDisplayID: sid)
-            })
+            }.environment(\.robotUseLiveGIFLayer, true))
             panel.orderFrontRegardless()
             pillPanels[sid] = panel
         }
@@ -185,10 +189,13 @@ final class MultiScreenCoordinator {
         mainPanel.hidesOnDeactivate = true
         mainPanel.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.floatingWindow)) + 4)
         mainPanel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
-        mainPanel.onEscape = { [weak self] in self?.hideMainPanel() }
+        mainPanel.onEscape = { [weak self] in
+            guard let self, !self.vm.dismissOverlayLayer() else { return }
+            self.hideMainPanel()
+        }
         mainPanel.contentView = FirstMouseHostingView(rootView: MainOverlayView(vm: vm) { [weak self] in
             self?.hideMainPanel()
-        })
+        }.environment(\.robotUseLiveGIFLayer, true))
     }
 
     func showToastPanel() {
@@ -289,11 +296,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var vm: AppViewModel!
     private var coordinator: MultiScreenCoordinator!
     private var statusItem: NSStatusItem!
+    private var validationHome: URL?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
         NSApp.appearance = NSAppearance(named: .darkAqua)
-        vm = AppViewModel()
+        if CommandLine.arguments.contains("--isolated-ui-check") {
+            let home = FileManager.default.temporaryDirectory.appendingPathComponent("TodoNotch-UI-\(UUID())")
+            do {
+                try FileManager.default.createDirectory(
+                    at: home, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700]
+                )
+                validationHome = home
+                vm = try AppViewModel.isolatedUIValidation(home: home)
+            } catch {
+                NSLog("Could not initialize isolated TodoNotch UI check")
+                NSApp.terminate(nil)
+                return
+            }
+        } else {
+            vm = AppViewModel()
+        }
         coordinator = MultiScreenCoordinator(vm: vm)
 
         vm.onRequestShowMainPopup = { [weak self] in self?.coordinator.showMainPanel() }
@@ -317,6 +340,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidResignActive(_ notification: Notification) {
         coordinator?.mainApplicationDidDeactivate()
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        if let validationHome { try? FileManager.default.removeItem(at: validationHome) }
     }
 
     private func setupStatusItem() {

@@ -70,29 +70,43 @@ public struct WebhookHTTPClient: Sendable {
 // MARK: - Push Dispatcher (Webhook)
 
 public actor PushDispatcher {
+    typealias SendWebhook = @Sendable (WebhookKind, String, String, String, AppLanguage) async throws -> Void
+
     private let store: SQLiteStore
     private let secrets: SecretStoreProtocol
-    private let webhook = WebhookHTTPClient()
+    private let sendWebhook: SendWebhook
 
     public init(store: SQLiteStore, secrets: SecretStoreProtocol) {
-        self.store = store
-        self.secrets = secrets
+        self.init(store: store, secrets: secrets, sendWebhook: WebhookHTTPClient().send)
     }
 
-    public func dispatch(event: RunEvent, config: AppConfig, lang: AppLanguage = .zhHans) async {
-        guard config.webhookEnabled else { return }
+    init(store: SQLiteStore, secrets: SecretStoreProtocol, sendWebhook: @escaping SendWebhook) {
+        self.store = store
+        self.secrets = secrets
+        self.sendWebhook = sendWebhook
+    }
+
+    /// Resend the current notification for one saved event.
+    public func resend(eventId: String, lang: AppLanguage = .zhHans) async {
+        guard let event = store.event(eventId: eventId), event.pushStatus == "failed" else { return }
+        await dispatch(event: event, lang: lang)
+    }
+
+    public func dispatch(event: RunEvent, lang: AppLanguage = .zhHans) async {
+        guard let target = store.loadWebhookTarget(from: secrets), target.enabled else { return }
         do {
-            guard let url = secrets.loadSecret(account: SecretAccount.webhookURL), !url.isEmpty else {
+            guard let url = target.url, !url.isEmpty else {
                 throw PushError.missingSecret(L10n.webhookMissingInKeychain(lang))
             }
-            try await webhook.send(
-                kind: config.webhookKind,
-                urlString: url,
-                title: L10n.displayTaskName(event.taskName, source: event.source, lang: lang),
-                body: L10n.displayEventSummary(event.summary, status: event.status, lang: lang),
-                lang: lang
+            try await sendWebhook(
+                target.kind,
+                url,
+                L10n.displayTaskName(event.taskName, source: event.source, lang: lang),
+                FailurePresentation.sentence(for: event, local: store.isLocalDispatchEvent(event), lang: lang)
+                    ?? L10n.displayEventSummary(event.summary, status: event.status, lang: lang),
+                lang
             )
-            store.appendAudit(action: "push_webhook", target: event.taskKey, result: "ok", detail: "sent via \(config.webhookKind.rawValue)")
+            store.appendAudit(action: "push_webhook", target: event.taskKey, result: "ok", detail: "sent via \(target.kind.rawValue)")
             store.updateEventPush(eventId: event.eventId, status: "sent", error: "")
         } catch {
             let msg = error.localizedDescription
@@ -101,20 +115,17 @@ public actor PushDispatcher {
         }
     }
 
-    public func sendTestWebhook(config: AppConfig, lang: AppLanguage = .zhHans) async -> Result<String, Error> {
+    public func sendTestWebhook(lang: AppLanguage = .zhHans) async -> Result<String, Error> {
         do {
-            guard let url = secrets.loadSecret(account: SecretAccount.webhookURL), !url.isEmpty else {
+            guard let target = store.loadWebhookTarget(from: secrets), target.enabled else {
+                throw PushError.invalidConfig(L10n.webhookDisabled(lang))
+            }
+            guard let url = target.url, !url.isEmpty else {
                 throw PushError.missingSecret(L10n.webhookEnterURLFirst(lang))
             }
-            try await webhook.send(
-                kind: config.webhookKind,
-                urlString: url,
-                title: L10n.webhookTestTitle(lang),
-                body: L10n.webhookTestBody(lang),
-                lang: lang
-            )
+            try await sendWebhook(target.kind, url, L10n.webhookTestTitle(lang), L10n.webhookTestBody(lang), lang)
             store.appendAudit(action: "push_webhook", target: "test", result: "ok", detail: "test webhook succeeded")
-            return .success(L10n.webhookTestSent(config.webhookKind, lang))
+            return .success(L10n.webhookTestSent(target.kind, lang))
         } catch {
             store.appendAudit(action: "push_webhook", target: "test", result: "failed", detail: error.localizedDescription)
             return .failure(error)

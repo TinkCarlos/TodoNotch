@@ -24,6 +24,9 @@ private enum ThemeA {
     static let textPrimary = Color(red: 243/255, green: 244/255, blue: 246/255)
     static let textSecondary = Color(red: 156/255, green: 163/255, blue: 175/255)
     static let textMuted = Color(red: 107/255, green: 114/255, blue: 128/255)
+    static let zeroAlert = Color(red: 139/255, green: 147/255, blue: 163/255)
+    static let controlBorder = Color.white.opacity(0.20)
+    static let dropdownBg = Color(red: 23/255, green: 27/255, blue: 37/255)
 }
 
 // MARK: - Tactile Button Style (Respects Reduce Motion)
@@ -54,43 +57,17 @@ struct NotchPillView: View {
         Group {
             if physicalNotchWidth > 0 {
                 HStack(spacing: 0) {
-                    ZStack {
-                        RobotFaceView(presentation: vm.robotPresentation, size: 19)
-                    }
-                    .frame(width: earWidth, alignment: .center)
+                    RobotFaceView(presentation: vm.robotPresentation, placement: .notch)
+                        .frame(width: earWidth)
 
                     Spacer().frame(width: physicalNotchWidth)
 
-                    ZStack {
-                        if vm.totalBadgeCount > 0 {
-                            Text("\(vm.totalBadgeCount)")
-                                .font(.system(size: 12, weight: .bold, design: .rounded))
-                                .monospacedDigit()
-                                .foregroundColor(vm.unreadAlertEvents.isEmpty ? ThemeA.amber : ThemeA.coralRed)
-                                .lineLimit(1)
-                                .contentTransition(reduceMotion ? .identity : .numericText())
-                        } else {
-                            Image(systemName: "checkmark")
-                                .font(.system(size: 10.5, weight: .bold))
-                                .foregroundColor(ThemeA.emerald)
-                        }
-                    }
-                    .frame(width: earWidth, alignment: .center)
+                    badge(width: earWidth, checkmarkSize: 10.5)
                 }
             } else {
                 HStack(spacing: 6) {
-                    RobotFaceView(presentation: vm.robotPresentation, size: 17)
-                    if vm.totalBadgeCount > 0 {
-                        Text("\(vm.totalBadgeCount)")
-                            .font(.system(size: 12, weight: .bold, design: .rounded))
-                            .monospacedDigit()
-                            .foregroundColor(vm.unreadAlertEvents.isEmpty ? ThemeA.amber : ThemeA.coralRed)
-                            .contentTransition(reduceMotion ? .identity : .numericText())
-                    } else {
-                        Image(systemName: "checkmark")
-                            .font(.system(size: 10, weight: .bold))
-                            .foregroundColor(ThemeA.emerald)
-                    }
+                    RobotFaceView(presentation: vm.robotPresentation, placement: .external)
+                    badge(width: 32, checkmarkSize: 10)
                 }
                 .padding(.horizontal, 12)
             }
@@ -108,6 +85,26 @@ struct NotchPillView: View {
         .contentShape(Rectangle())
         .onTapGesture { onTap() }
         .preferredColorScheme(.dark)
+    }
+
+    private func badge(width: CGFloat, checkmarkSize: CGFloat) -> some View {
+        Group {
+            if vm.totalBadgeCount > 0 {
+                Text(verbatim: String(vm.totalBadgeCount))
+                    .font(.system(size: 12, weight: .bold, design: .rounded))
+                    .monospacedDigit()
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.6)
+                    .foregroundColor(vm.unreadAlertEvents.isEmpty ? ThemeA.amber : ThemeA.coralRed)
+                    .contentTransition(reduceMotion ? .identity : .numericText())
+            } else {
+                Image(systemName: "checkmark")
+                    .font(.system(size: checkmarkSize, weight: .bold))
+                    .foregroundColor(ThemeA.emerald)
+            }
+        }
+        .frame(width: width)
+        .accessibilityLabel(Text("\(vm.totalBadgeCount)"))
     }
 }
 
@@ -294,7 +291,8 @@ struct MainOverlayView: View {
     @State private var activeTab = 0
     @State private var expandedTaskKey: String? = nil
     @State private var expandedPausedSources: Set<TaskSource> = []
-    @State private var openDropdownId: String? = nil
+    @FocusState private var settingsFieldFocus: SettingsField?
+    @State private var healthHovered = false
     @State private var selectedSourceFilter: TaskSource? = nil
     @State private var refreshSpinCount = 0
 
@@ -361,7 +359,16 @@ struct MainOverlayView: View {
                     lineWidth: 1
                 )
         )
-        .onExitCommand(perform: onClose)
+        .disabled(vm.retryConfirm != nil)
+        .accessibilityHidden(vm.retryConfirm != nil)
+        .overlay {
+            if let pending = vm.retryConfirm {
+                retryConfirmation(pending)
+            }
+        }
+        .onExitCommand {
+            if !vm.dismissOverlayLayer() { onClose() }
+        }
         .onChange(of: vm.showOnboarding) { _, show in
             if show {
                 switchTab(2)
@@ -369,6 +376,108 @@ struct MainOverlayView: View {
             }
         }
         .preferredColorScheme(.dark)
+    }
+
+    private func retryConfirmation(_ pending: RetryConfirmState) -> some View {
+        ZStack {
+            Color.black.opacity(0.63).contentShape(Rectangle()).onTapGesture {}
+            VStack(alignment: .leading, spacing: 12) {
+                Text(L10n.retryAgain(lang)).font(.headline)
+                Text(pending.message)
+                    .font(.system(size: 12))
+                    .foregroundStyle(ThemeA.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                HStack {
+                    Spacer()
+                    Button(L10n.retryCancel(lang), action: vm.cancelPendingRetry)
+                        .keyboardShortcut(.cancelAction)
+                    Button(L10n.retryConfirmAction(lang), action: vm.confirmPendingRetry)
+                        .buttonStyle(.borderedProminent)
+                        .accessibilityIdentifier("confirm-event-retry")
+                }
+            }
+            .padding(16)
+            .frame(width: 340)
+            .background(ThemeA.panelBottom, in: RoundedRectangle(cornerRadius: 10))
+            .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(ThemeA.hairline))
+        }
+        .clipShape(RoundedRectangle(cornerRadius: 16))
+    }
+
+    private func eventSummary(_ event: RunEvent) -> String {
+        if event.status == .running {
+            if let live = vm.liveDispatch(for: event), "dispatch:\(live.dispatchId)" == event.eventId {
+                return dispatchStatusText(live)
+            }
+            return L10n.dispatchStatusLabel(.running, lang)
+        }
+        return vm.failureReason(for: event) ?? L10n.displayEventSummary(event.summary, status: event.status, lang: lang)
+    }
+
+    @ViewBuilder
+    private func eventRetryRelation(_ event: RunEvent) -> some View {
+        if event.retryOfEventId != nil || event.retryDispatchId != nil {
+            HStack(spacing: 6) {
+                if event.retryOfEventId != nil { Text(L10n.retryChildMark(lang)) }
+                if event.retryDispatchId != nil { Text(L10n.retryParentMark(lang)) }
+            }
+            .font(.system(size: 9.5, weight: .semibold))
+            .foregroundStyle(ThemeA.textMuted)
+        }
+    }
+
+    @ViewBuilder
+    private func eventRetryAction(_ event: RunEvent) -> some View {
+        if vm.attemptingRetryEventIds.contains(event.eventId) {
+            Text(L10n.retryAttempting(lang))
+                .font(.system(size: 10))
+                .foregroundStyle(ThemeA.textMuted)
+                .accessibilityIdentifier("event-retry-preparing-\(event.eventId)")
+        } else if let childId = event.retryDispatchId {
+            let child = vm.event(eventId: "dispatch:\(childId)")
+            if child?.status == .running {
+                Text(child.map(eventSummary) ?? L10n.dispatchStatusLabel(.running, lang))
+                    .font(.system(size: 10))
+                    .foregroundStyle(ThemeA.cobaltText)
+            }
+        } else if vm.canRetry(event) {
+            Button(L10n.retryAgain(lang)) { vm.retryFailedEvent(event) }
+                .buttonStyle(TactilePressStyle())
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(ThemeA.cobaltText)
+                .help(L10n.retryRunHelp(lang))
+                .accessibilityIdentifier("event-retry-\(event.eventId)")
+        }
+    }
+
+    @ViewBuilder
+    private func originalFailure(for dispatch: TodoDispatchRecord) -> some View {
+        if !dispatch.parentEventId.isEmpty, let parent = vm.event(eventId: dispatch.parentEventId) {
+            HStack(alignment: .top, spacing: 6) {
+                Text(L10n.retryParentMark(lang))
+                    .fontWeight(.semibold)
+                Text(eventSummary(parent))
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 0)
+                if !parent.logPath.isEmpty {
+                    Button(action: { vm.openFileSafely(parent.logPath) }) {
+                        Image(systemName: "terminal")
+                    }
+                    .buttonStyle(TactilePressStyle())
+                    .help(L10n.openLogHelp(lang))
+                    .accessibilityLabel(L10n.openLogHelp(lang))
+                }
+            }
+            .font(.system(size: 10.5))
+            .foregroundStyle(ThemeA.textSecondary)
+        }
+    }
+
+    private func dispatchStatusText(_ dispatch: TodoDispatchRecord) -> String {
+        if RetryRules.isUnconfirmed(dispatch) {
+            return L10n.pendingRun(lang)
+        }
+        return L10n.dispatchStatusLabel(dispatch.status, lang)
     }
 
     private var hairlineDivider: some View {
@@ -381,15 +490,18 @@ struct MainOverlayView: View {
 
     private var headerBar: some View {
         HStack(spacing: 9) {
-            RobotFaceView(presentation: vm.robotPresentation, size: 22)
+            RobotFaceView(presentation: vm.robotPresentation, placement: .header)
             Text("TodoNotch")
                 .font(.system(size: 14, weight: .semibold))
                 .foregroundColor(ThemeA.textPrimary)
 
             HStack(spacing: 5) {
-                statChip(icon: "exclamationmark.triangle.fill", count: vm.unreadAlertEvents.count, color: ThemeA.coralRed)
-                statChip(icon: "person.fill", count: vm.personalTodosOpen.count, color: ThemeA.amber)
-                statChip(icon: "hammer.fill", count: vm.projectTodosOpen.count, color: ThemeA.cobalt)
+                statChip(icon: "exclamationmark.triangle.fill", count: vm.unreadAlertEvents.count,
+                         name: L10n.unreadAlertsCount(lang), color: ThemeA.coralRed, tab: 0)
+                statChip(icon: "person.fill", count: vm.personalTodosOpen.count,
+                         name: L10n.personalTodosCount(lang), color: ThemeA.amber, tab: 1)
+                statChip(icon: "hammer.fill", count: vm.projectTodosOpen.count,
+                         name: L10n.projectTodosCount(lang), color: ThemeA.cobaltText, tab: 1)
             }
 
             Spacer(minLength: 4)
@@ -409,7 +521,8 @@ struct MainOverlayView: View {
                     .clipShape(RoundedRectangle(cornerRadius: 6))
             }
             .buttonStyle(TactilePressStyle())
-            .help(lang == .zhHans ? "切换为 English" : "Switch to 简体中文")
+            .help(L10n.quickLanguageHelp(lang))
+            .accessibilityLabel(L10n.quickLanguageHelp(lang))
 
             Button(action: {
                 if !reduceMotion {
@@ -431,6 +544,7 @@ struct MainOverlayView: View {
             .buttonStyle(TactilePressStyle())
             .keyboardShortcut("r", modifiers: .command)
             .help(L10n.refreshHelp(lang))
+            .accessibilityLabel(L10n.refreshHelp(lang))
 
             Button(action: onClose) {
                 Image(systemName: "chevron.up")
@@ -443,25 +557,33 @@ struct MainOverlayView: View {
             }
             .buttonStyle(TactilePressStyle())
             .help(L10n.collapseHelp(lang))
+            .accessibilityLabel(L10n.collapseHelp(lang))
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 11)
         .background(ThemeA.barBg)
     }
 
-    private func statChip(icon: String, count: Int, color: Color) -> some View {
-        HStack(spacing: 3.5) {
-            Image(systemName: icon).font(.system(size: 9))
-            Text("\(count)")
-                .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
-                .monospacedDigit()
-                .contentTransition(reduceMotion ? .identity : .numericText())
+    private func statChip(icon: String, count: Int, name: String, color: Color, tab: Int) -> some View {
+        Button(action: { switchTab(tab) }) {
+            HStack(spacing: 3.5) {
+                Image(systemName: icon).font(.system(size: 9))
+                Text("\(count)")
+                    .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                    .monospacedDigit()
+                    .contentTransition(reduceMotion ? .identity : .numericText())
+            }
+            .foregroundStyle(count > 0 ? color : ThemeA.zeroAlert)
+            .padding(.horizontal, 6.5)
+            .frame(minHeight: 20)
+            .background(count > 0 ? color.opacity(0.13) : .white.opacity(0.045), in: RoundedRectangle(cornerRadius: 6))
+            .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(count > 0 ? color.opacity(0.23) : ThemeA.outerBorder))
+            .contentShape(RoundedRectangle(cornerRadius: 6))
         }
-        .foregroundColor(count > 0 ? color : ThemeA.textMuted)
-        .padding(.horizontal, 6.5)
-        .padding(.vertical, 3)
-        .background(count > 0 ? color.opacity(0.14) : Color.white.opacity(0.035))
-        .clipShape(RoundedRectangle(cornerRadius: 6))
+        .buttonStyle(TactilePressStyle())
+        .help(name)
+        .accessibilityLabel(name)
+        .accessibilityValue(Text("\(count)"))
     }
 
     // MARK: - Sliding Indicator Tab Bar
@@ -472,14 +594,16 @@ struct MainOverlayView: View {
             tabButton(icon: "checklist", title: L10n.tabTodos(lang), idx: 1, badge: vm.unreadAlertEvents.count + vm.personalTodosOpen.count + vm.projectTodosOpen.count, shortcut: "2")
             tabButton(icon: "gearshape", title: L10n.tabSettings(lang), idx: 2, badge: 0, shortcut: "3")
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 7)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 6)
         .background(ThemeA.recessedBg.opacity(0.65))
         .overlay(alignment: .bottom) { hairlineDivider }
     }
 
     private func switchTab(_ idx: Int) {
-        openDropdownId = nil
+        if idx != 2 {
+            vm.openSettingsDropdownID = nil
+        }
         if reduceMotion {
             activeTab = idx
         } else {
@@ -526,6 +650,7 @@ struct MainOverlayView: View {
         }
         .buttonStyle(TactilePressStyle(scale: 0.98))
         .keyboardShortcut(shortcut, modifiers: .command)
+        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
     // MARK: - Tab 0: Scheduled Tasks (Hairline List + 2pt Left Accent + 7-Day Rhythm Strip)
@@ -706,7 +831,7 @@ struct MainOverlayView: View {
         let isExpanded = expandedTaskKey == task.taskKey
         let isActive = task.sourceStatus == "active"
         let dispatch = vm.dispatchesByKey[task.taskKey]
-        let isManualRunning = dispatch?.status == .running
+        let isManualRunning = dispatch?.status == .running || dispatch?.status == .stopping
         let accentBarColor = isManualRunning
             ? ThemeA.cobalt
             : (isActive ? statusColor(task.lastRunStatus) : ThemeA.textMuted.opacity(0.45))
@@ -736,18 +861,35 @@ struct MainOverlayView: View {
                                 .foregroundColor(isActive ? ThemeA.textPrimary : ThemeA.textMuted)
                                 .lineLimit(1)
 
-                            if let dispatch {
-                                let isStopping = vm.stoppingKeys.contains(task.taskKey) && dispatch.status == .running
-                                let dColor = isStopping ? ThemeA.amber : dispatchStatusColor(dispatch.status)
+                            let rowBadge: (color: Color, label: String)? = {
+                                if let dispatch, isManualRunning {
+                                    let isStopping = dispatch.status == .stopping || vm.stoppingKeys.contains(task.taskKey)
+                                    return (
+                                        isStopping ? ThemeA.amber : dispatchStatusColor(dispatch.status),
+                                        isStopping ? L10n.stoppingLabel(lang) : dispatchStatusText(dispatch)
+                                    )
+                                }
+                                if task.lastRunStatus == .running {
+                                    return (ThemeA.cobalt, L10n.dispatchStatusLabel(.running, lang))
+                                }
+                                if let dispatch {
+                                    let needsAction = dispatch.status == .needsAttention || RetryRules.isUnconfirmed(dispatch)
+                                    if needsAction || (task.lastRunAt ?? 0) <= dispatch.updatedAt {
+                                        return (dispatchStatusColor(dispatch.status), dispatchStatusText(dispatch))
+                                    }
+                                }
+                                return nil
+                            }()
+                            if let rowBadge {
                                 HStack(spacing: 3.5) {
-                                    Circle().fill(dColor).frame(width: 5, height: 5)
-                                    Text(isStopping ? L10n.stoppingLabel(lang) : L10n.dispatchStatusLabel(dispatch.status, lang))
+                                    Circle().fill(rowBadge.color).frame(width: 5, height: 5)
+                                    Text(rowBadge.label)
                                         .font(.system(size: 9.5, weight: .semibold))
                                 }
-                                .foregroundColor(dColor)
+                                .foregroundColor(rowBadge.color)
                                 .padding(.horizontal, 5.5)
                                 .padding(.vertical, 1)
-                                .background(dColor.opacity(0.14))
+                                .background(rowBadge.color.opacity(0.14))
                                 .clipShape(Capsule())
                             }
                         }
@@ -782,7 +924,7 @@ struct MainOverlayView: View {
                 if vm.canRunScheduledTask(task) {
                     if isManualRunning {
                         if vm.canStopDispatchDirectly(dispatch) {
-                            let isStopping = vm.stoppingKeys.contains(task.taskKey)
+                            let isStopping = dispatch?.status == .stopping || vm.stoppingKeys.contains(task.taskKey)
                             Button(action: {
                                 vm.stopDispatch(forKey: task.taskKey)
                             }) {
@@ -893,8 +1035,13 @@ struct MainOverlayView: View {
                                 Text(L10n.latestManualRunLabel(lang))
                                     .font(.system(size: 9.5, weight: .semibold))
                                     .foregroundColor(ThemeA.cobaltText)
-                                let isStopping = vm.stoppingKeys.contains(task.taskKey) && dispatch.status == .running
-                                Text(isStopping ? L10n.stoppingLabel(lang) : L10n.dispatchStatusLabel(dispatch.status, lang))
+                                if !dispatch.parentEventId.isEmpty {
+                                    Text(L10n.retryChildMark(lang))
+                                        .font(.system(size: 9.5))
+                                        .foregroundStyle(ThemeA.textMuted)
+                                }
+                                let isStopping = dispatch.status == .stopping || vm.stoppingKeys.contains(task.taskKey)
+                                Text(isStopping ? L10n.stoppingLabel(lang) : dispatchStatusText(dispatch))
                                     .font(.system(size: 9.5, weight: .semibold))
                                     .foregroundColor(isStopping ? ThemeA.amber : dispatchStatusColor(dispatch.status))
                                 Spacer()
@@ -908,17 +1055,23 @@ struct MainOverlayView: View {
                                     .buttonStyle(TactilePressStyle())
                                 }
                             }
-                            let latestReply = taskTurns.last(where: { $0.role == "assistant" })?.text
-                            let showRunSummary = dispatch.status == .failed
-                                || dispatch.summary == TodoDispatchRunner.unconfirmedAntigravitySummary
-                                || dispatch.summary == TodoDispatchRunner.missingAntigravityReplySummary
-                            let text = showRunSummary ? dispatch.summary : latestReply ?? dispatch.summary
-                            if !text.isEmpty {
-                                Text(text)
+                            originalFailure(for: dispatch)
+                            if let event = vm.event(eventId: "dispatch:\(dispatch.dispatchId)"),
+                               let reason = vm.failureReason(for: event) {
+                                Text(reason)
                                     .font(.system(size: 10.5))
-                                    .foregroundColor(ThemeA.textPrimary.opacity(0.9))
-                                    .lineLimit(4)
+                                    .foregroundStyle(ThemeA.coralRed)
                                     .fixedSize(horizontal: false, vertical: true)
+                                eventRetryAction(event)
+                            } else if dispatch.status != .running && dispatch.status != .stopping {
+                                let text = taskTurns.last(where: { $0.role == "assistant" })?.text ?? dispatch.summary
+                                if !text.isEmpty {
+                                    Text(text)
+                                        .font(.system(size: 10.5))
+                                        .foregroundColor(ThemeA.textPrimary.opacity(0.9))
+                                        .lineLimit(4)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
                             }
                         }
                         .padding(7)
@@ -945,10 +1098,14 @@ struct MainOverlayView: View {
                                 Text(dateStr)
                                     .font(.system(size: 10, design: .monospaced))
                                     .foregroundColor(ThemeA.textMuted)
-                                Text(L10n.displayEventSummary(ev.summary, status: ev.status, lang: lang))
-                                    .font(.system(size: 11))
-                                    .foregroundColor(ThemeA.textPrimary.opacity(0.88))
-                                    .lineLimit(1)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    eventRetryRelation(ev)
+                                    Text(eventSummary(ev))
+                                        .font(.system(size: 11))
+                                        .foregroundColor(ThemeA.textPrimary.opacity(0.88))
+                                        .fixedSize(horizontal: false, vertical: true)
+                                    eventRetryAction(ev)
+                                }
                                 Spacer(minLength: 4)
                                 desktopTaskButton(for: task, accessibilityId: "desktop-task-\(ev.eventId)", labelSuffix: dateStr)
                                 if !ev.artifactPath.isEmpty {
@@ -971,12 +1128,13 @@ struct MainOverlayView: View {
                                 }
                                 if ev.pushStatus == "failed" {
                                     Button(action: { vm.retryPush(for: ev) }) {
-                                        Image(systemName: "arrow.clockwise.circle.fill")
+                                        Image(systemName: "paperplane")
                                             .font(.system(size: 11))
                                             .foregroundColor(ThemeA.amber)
                                     }
                                     .buttonStyle(TactilePressStyle())
                                     .help(L10n.retryPushHelp(lang))
+                                    .accessibilityLabel(L10n.retryPushHelp(lang))
                                 }
                             }
                             .padding(.vertical, 2)
@@ -1055,55 +1213,34 @@ struct MainOverlayView: View {
                                         Text(L10n.displayTaskName(ev.taskName, source: ev.source, lang: lang))
                                             .font(.system(size: 12, weight: .semibold))
                                             .foregroundColor(Color(red: 254/255, green: 226/255, blue: 226/255))
-                                        Text(L10n.displayEventSummary(ev.summary, status: ev.status, lang: lang))
+                                        eventRetryRelation(ev)
+                                        Text(eventSummary(ev))
                                             .font(.system(size: 11))
                                             .foregroundColor(Color(red: 252/255, green: 165/255, blue: 165/255))
+                                            .fixedSize(horizontal: false, vertical: true)
+                                        eventRetryAction(ev)
                                     }
                                     Spacer(minLength: 4)
-                                    if let matchedTask = vm.tasks.first(where: { $0.taskKey == ev.taskKey }),
-                                       vm.canRunScheduledTask(matchedTask) {
-                                        let alertDispatch = vm.dispatchesByKey[ev.taskKey]
-                                        let isRunningAlert = alertDispatch?.status == .running
-                                        let isStoppingAlert = isRunningAlert && vm.stoppingKeys.contains(ev.taskKey)
-                                        if isRunningAlert {
-                                            if vm.canStopDispatchDirectly(alertDispatch) {
-                                                Button(action: { vm.stopDispatch(forKey: ev.taskKey) }) {
-                                                    Image(systemName: isStoppingAlert ? "hourglass" : "stop.fill")
-                                                        .font(.system(size: 10, weight: .bold))
-                                                        .foregroundColor(ThemeA.coralRed)
-                                                        .frame(width: 25, height: 25)
-                                                        .background(ThemeA.coralRed.opacity(0.18))
-                                                        .overlay(RoundedRectangle(cornerRadius: 6).stroke(ThemeA.coralRed.opacity(0.45), lineWidth: 1))
-                                                        .clipShape(RoundedRectangle(cornerRadius: 6))
-                                                }
-                                                .buttonStyle(TactilePressStyle())
-                                                .disabled(isStoppingAlert)
-                                                .opacity(isStoppingAlert ? 0.55 : 1.0)
-                                                .help(isStoppingAlert ? L10n.stoppingLabel(lang) : L10n.stopTaskHelp(lang))
-                                            } else {
-                                                Button(action: { vm.openAntigravityDesktop(notice: true) }) {
-                                                    Image(systemName: "arrow.up.right.square")
-                                                        .font(.system(size: 11, weight: .semibold))
-                                                        .foregroundColor(ThemeA.cobaltText)
-                                                        .frame(width: 25, height: 25)
-                                                        .background(ThemeA.cobalt.opacity(0.14))
-                                                        .overlay(RoundedRectangle(cornerRadius: 6).stroke(ThemeA.cobalt.opacity(0.35), lineWidth: 1))
-                                                        .clipShape(RoundedRectangle(cornerRadius: 6))
-                                                }
-                                                .buttonStyle(TactilePressStyle())
-                                                .help(L10n.openInAntigravityToStopHelp(lang))
-                                            }
-                                        } else {
-                                            Button(action: { vm.dispatchScheduledTask(matchedTask) }) {
-                                                Image(systemName: "play.fill")
-                                                    .font(.system(size: 10, weight: .bold))
-                                                    .foregroundColor(.white)
+                                    if let task = vm.tasks.first(where: { $0.taskKey == ev.taskKey }),
+                                       vm.canRunScheduledTask(task) {
+                                        desktopTaskButton(for: task, accessibilityId: "desktop-alert-\(ev.eventId)")
+                                    }
+                                    if let running = vm.liveDispatch(for: ev) {
+                                        if vm.canStopDispatchDirectly(running) {
+                                            Button(action: { vm.stopDispatch(forKey: running.todoKey) }) {
+                                                Image(systemName: "stop.fill")
+                                                    .font(.system(size: 10, weight: .semibold))
+                                                    .foregroundStyle(ThemeA.coralRed)
                                                     .frame(width: 25, height: 25)
-                                                    .background(ThemeA.cobalt)
-                                                    .clipShape(RoundedRectangle(cornerRadius: 6))
+                                                    .background(ThemeA.coralRed.opacity(0.18), in: RoundedRectangle(cornerRadius: 6))
                                             }
                                             .buttonStyle(TactilePressStyle())
-                                            .help(L10n.rerunAlertHelp(lang))
+                                            .help(L10n.stopTaskHelp(lang))
+                                            .accessibilityLabel(L10n.stopTaskHelp(lang))
+                                        } else if running.status == .stopping {
+                                            Image(systemName: "hourglass")
+                                                .foregroundStyle(ThemeA.coralRed)
+                                                .accessibilityLabel(L10n.stoppingLabel(lang))
                                         }
                                     }
                                     if !ev.logPath.isEmpty {
@@ -1262,7 +1399,7 @@ struct MainOverlayView: View {
     private func todoHairlineRow(_ item: TodoItem, accent: Color) -> some View {
         let isSelected = vm.selectedTodoKeys.contains(item.todoKey)
         let dispatch = vm.dispatchesByKey[item.todoKey]
-        let isRunning = dispatch?.status == .running
+        let isRunning = dispatch?.status == .running || dispatch?.status == .stopping
         let isExpanded = vm.expandedTodoKey == item.todoKey
         let cleanDisplay = TodoMarkdownParser.stripSourceSuffix(item.text)
 
@@ -1335,7 +1472,7 @@ struct MainOverlayView: View {
 
                         Spacer(minLength: 4)
 
-                        let isStopping = vm.stoppingKeys.contains(item.todoKey)
+                        let isStopping = dispatch?.status == .stopping || vm.stoppingKeys.contains(item.todoKey)
                         let canStop = vm.canStopDispatchDirectly(dispatch)
                         let actionLabel = isStopping ? L10n.stoppingLabel(lang)
                             : isRunning ? L10n.stopTaskHelp(lang) : L10n.runTodoNowHelp(lang)
@@ -1394,7 +1531,7 @@ struct MainOverlayView: View {
 
     private func dispatchStatusColor(_ status: TodoDispatchStatus) -> Color {
         switch status {
-        case .running: return ThemeA.cobalt
+        case .running, .stopping: return ThemeA.cobalt
         case .completed: return ThemeA.emerald
         case .needsAttention: return ThemeA.amber
         case .failed: return ThemeA.coralRed
@@ -1403,14 +1540,14 @@ struct MainOverlayView: View {
     }
 
     private func todoDispatchPill(dispatch: TodoDispatchRecord, isExpanded: Bool, onTap: @escaping () -> Void) -> some View {
-        let isStopping = dispatch.status == .running && vm.stoppingKeys.contains(dispatch.todoKey)
+        let isStopping = dispatch.status == .stopping || vm.stoppingKeys.contains(dispatch.todoKey)
         let color = isStopping ? ThemeA.amber : dispatchStatusColor(dispatch.status)
         return Button(action: onTap) {
             HStack(spacing: 4) {
                 Circle()
                     .fill(color)
                     .frame(width: 5.5, height: 5.5)
-                Text("\(isStopping ? L10n.stoppingLabel(lang) : L10n.dispatchStatusLabel(dispatch.status, lang)) · \(L10n.speakerAgent(dispatch.agent))")
+                Text("\(isStopping ? L10n.stoppingLabel(lang) : dispatchStatusText(dispatch)) · \(L10n.speakerAgent(dispatch.agent))")
                     .font(.system(size: 10, weight: .semibold))
                     .lineLimit(1)
                 Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
@@ -1433,22 +1570,34 @@ struct MainOverlayView: View {
         let sidPrefix = String((dispatch?.sessionId ?? item.sources.last?.sessionPrefix ?? "").prefix(8))
 
         return VStack(alignment: .leading, spacing: 7) {
-            if let dispatch, !dispatch.summary.isEmpty, !turns.isEmpty,
-               dispatch.status == .failed || dispatch.summary == TodoDispatchRunner.unconfirmedAntigravitySummary
-                   || dispatch.summary == TodoDispatchRunner.missingAntigravityReplySummary {
-                Text(dispatch.summary)
+            if let dispatch {
+                originalFailure(for: dispatch)
+                if !dispatch.parentEventId.isEmpty {
+                    Text("\(L10n.retryChildMark(lang)) · \(dispatchStatusText(dispatch))")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(dispatchStatusColor(dispatch.status))
+                }
+            }
+            let event = dispatch.flatMap { vm.event(eventId: "dispatch:\($0.dispatchId)") }
+            let reason = event.flatMap(vm.failureReason)
+            if let event, let reason {
+                Text(reason)
                     .font(.system(size: 10.5))
                     .foregroundColor(ThemeA.coralRed)
+                    .fixedSize(horizontal: false, vertical: true)
+                eventRetryAction(event)
             }
             if turns.isEmpty {
-                HStack(spacing: 6) {
-                    Image(systemName: "text.bubble")
-                        .font(.system(size: 10))
-                    Text(dispatch?.summary.isEmpty == false ? dispatch!.summary : L10n.noConversationYet(lang))
-                        .font(.system(size: 10.5))
-                        .lineLimit(3)
+                if reason == nil {
+                    HStack(spacing: 6) {
+                        Image(systemName: "text.bubble")
+                            .font(.system(size: 10))
+                        Text(dispatch?.summary.isEmpty == false ? dispatch!.summary : L10n.noConversationYet(lang))
+                            .font(.system(size: 10.5))
+                            .lineLimit(3)
+                    }
+                    .foregroundColor(ThemeA.textMuted)
                 }
-                .foregroundColor(ThemeA.textMuted)
             } else {
                 ForEach(turns) { turn in
                     let isUser = turn.role == "user"
@@ -1504,301 +1653,324 @@ struct MainOverlayView: View {
     // MARK: - Tab 2: Settings (Language i18n + Lmemory + DND/Display + Webhook)
 
     private var settingsTab: some View {
-        VStack(spacing: 0) {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 15) {
-                    // 1. Language & IP Auto-Detection (REQ-007)
-                    VStack(alignment: .leading, spacing: 7) {
-                        HStack {
-                            sectionLabel(icon: "globe", title: L10n.languageSection(lang), count: 0, color: ThemeA.cobaltText)
-                            Spacer()
-                            Text(L10n.languageHint(mode: vm.config.languageMode, country: vm.config.detectedIPCountry, effective: lang, lang: lang))
-                                .font(.system(size: 10))
-                                .foregroundColor(ThemeA.textMuted)
-                                .lineLimit(1)
-                        }
-
-                        DarkDropdown(
-                            id: "language",
-                            openId: $openDropdownId,
-                            selection: Binding(
-                                get: { vm.config.languageMode },
-                                set: { vm.setLanguageMode($0) }
-                            ),
-                            options: [
-                                (LanguageMode.auto, L10n.languageAuto(lang)),
-                                (LanguageMode.zhHans, L10n.languageZh(lang)),
-                                (LanguageMode.en, L10n.languageEn(lang))
-                            ]
-                        )
+        ScrollViewReader { scroll in
+            VStack(spacing: 0) {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 10) {
+                        languageSettings(scroll)
+                        hairlineDivider
+                        lmemorySettings
+                        hairlineDivider
+                        dndDisplaySettings(scroll)
+                        hairlineDivider
+                        webhookSettings(scroll)
                     }
-
-                    hairlineDivider
-
-                    // 2. Lmemory Integration
-                    VStack(alignment: .leading, spacing: 8) {
-                        sectionLabel(icon: "brain.head.profile", title: L10n.lmemorySection(lang), count: 0, color: ThemeA.cobaltText)
-
-                        if let env = vm.detectedEnv {
-                            LazyVGrid(columns: [GridItem(.flexible(), spacing: 7), GridItem(.flexible(), spacing: 7)], spacing: 7) {
-                                ForEach(env.agents) { ag in
-                                    HStack(spacing: 6) {
-                                        Text(ag.displayName)
-                                            .font(.system(size: 11.5, weight: .medium))
-                                            .foregroundColor(ThemeA.textPrimary)
-                                            .lineLimit(1)
-                                        Spacer()
-                                        Circle()
-                                            .fill(ag.lmemoryConnected ? ThemeA.emerald : (ag.installed ? ThemeA.amber : ThemeA.textMuted))
-                                            .frame(width: 6, height: 6)
-                                    }
-                                    .padding(.horizontal, 9)
-                                    .padding(.vertical, 6.5)
-                                    .background(Color.white.opacity(0.03))
-                                    .overlay(RoundedRectangle(cornerRadius: 7).stroke(ThemeA.hairline, lineWidth: 1))
-                                    .clipShape(RoundedRectangle(cornerRadius: 7))
-                                }
-                            }
-                        }
-
-                        TextField(L10n.vaultPlaceholder(lang), text: $vm.config.vaultPath)
-                            .textFieldStyle(.plain)
-                            .font(.system(size: 11.5, design: .monospaced))
-                            .foregroundColor(ThemeA.textPrimary)
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 6)
-                            .background(ThemeA.recessedBg)
-                            .overlay(RoundedRectangle(cornerRadius: 7).stroke(ThemeA.hairline, lineWidth: 1))
-                            .clipShape(RoundedRectangle(cornerRadius: 7))
-
-                        HStack(spacing: 8) {
-                            Button(action: { vm.runOneClickDeploy() }) {
-                                Label(vm.isDeploying ? L10n.deploying(lang) : L10n.backupAndDeploy(lang), systemImage: "arrow.down.circle")
-                                    .font(.system(size: 11.5, weight: .medium))
-                                    .foregroundColor(ThemeA.textPrimary)
-                                    .padding(.horizontal, 10)
-                                    .padding(.vertical, 5.5)
-                                    .background(Color.white.opacity(0.055))
-                                    .overlay(RoundedRectangle(cornerRadius: 7).stroke(Color.white.opacity(0.11), lineWidth: 1))
-                                    .clipShape(RoundedRectangle(cornerRadius: 7))
-                            }
-                            .disabled(vm.isDeploying)
-                            .buttonStyle(TactilePressStyle())
-
-                            Button(action: { vm.prepareOnboarding() }) {
-                                Image(systemName: "arrow.clockwise")
-                                    .font(.system(size: 11, weight: .semibold))
-                                    .foregroundColor(ThemeA.textSecondary)
-                                    .frame(width: 26, height: 26)
-                                    .background(Color.white.opacity(0.045))
-                                    .overlay(RoundedRectangle(cornerRadius: 7).stroke(ThemeA.hairline, lineWidth: 1))
-                                    .clipShape(RoundedRectangle(cornerRadius: 7))
-                            }
-                            .buttonStyle(TactilePressStyle())
-                            .help(L10n.redetectHelp(lang))
-                        }
-
-                        if !vm.deployResults.isEmpty {
-                            VStack(alignment: .leading, spacing: 4) {
-                                ForEach(vm.deployResults) { r in
-                                    HStack(spacing: 5) {
-                                        Image(systemName: r.status == "ok" ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
-                                            .font(.system(size: 10))
-                                            .foregroundColor(r.status == "ok" ? ThemeA.emerald : ThemeA.amber)
-                                        Text("\(r.agent): \(r.message)")
-                                            .font(.system(size: 10.5))
-                                            .foregroundColor(ThemeA.textSecondary)
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    hairlineDivider
-
-                    // 3. DND & Multi-Screen
-                    VStack(alignment: .leading, spacing: 8) {
-                        sectionLabel(icon: "moon.zzz", title: L10n.dndScreenSection(lang), count: 0, color: ThemeA.amber)
-
-                        DarkCheckbox(title: L10n.focusDND(lang), isOn: $vm.config.focusMode)
-                        DarkCheckbox(title: L10n.scheduledDND(lang), isOn: $vm.config.dndEnabled)
-
-                        if vm.config.dndEnabled {
-                            HStack(spacing: 7) {
-                                TextField("22:00", text: $vm.config.dndStart)
-                                    .textFieldStyle(.plain)
-                                    .font(.system(size: 11.5, design: .monospaced))
-                                    .foregroundColor(ThemeA.textPrimary)
-                                    .padding(.horizontal, 8)
-                                    .padding(.vertical, 5)
-                                    .frame(width: 66)
-                                    .background(ThemeA.recessedBg)
-                                    .overlay(RoundedRectangle(cornerRadius: 6).stroke(ThemeA.hairline, lineWidth: 1))
-                                    .clipShape(RoundedRectangle(cornerRadius: 6))
-
-                                Image(systemName: "arrow.right")
-                                    .font(.system(size: 10))
-                                    .foregroundColor(ThemeA.textMuted)
-
-                                TextField("08:30", text: $vm.config.dndEnd)
-                                    .textFieldStyle(.plain)
-                                    .font(.system(size: 11.5, design: .monospaced))
-                                    .foregroundColor(ThemeA.textPrimary)
-                                    .padding(.horizontal, 8)
-                                    .padding(.vertical, 5)
-                                    .frame(width: 66)
-                                    .background(ThemeA.recessedBg)
-                                    .overlay(RoundedRectangle(cornerRadius: 6).stroke(ThemeA.hairline, lineWidth: 1))
-                                    .clipShape(RoundedRectangle(cornerRadius: 6))
-                            }
-                            if !vm.dndErrorMsg.isEmpty {
-                                Text(vm.dndErrorMsg)
-                                    .font(.system(size: 10.5))
-                                    .foregroundColor(ThemeA.coralRed)
-                            }
-                        }
-
-                        let screenOptions: [(String, String)] = [("all", L10n.allScreens(lang))] + NSScreen.screens.map { s in
-                            let id = (s.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value ?? 0
-                            return ("locked:\(id)", L10n.lockedScreen(s.localizedName, lang))
-                        }
-                        DarkDropdown(
-                            id: "screenMode",
-                            openId: $openDropdownId,
-                            selection: $vm.config.screenMode,
-                            options: screenOptions
-                        )
-                    }
-
-                    hairlineDivider
-
-                    // 4. External Push (Webhook Only)
-                    VStack(alignment: .leading, spacing: 8) {
-                        sectionLabel(icon: "paperplane.fill", title: L10n.pushSection(lang), count: 0, color: ThemeA.emerald)
-
-                        DarkCheckbox(title: "Webhook", isOn: $vm.config.webhookEnabled)
-
-                        if vm.config.webhookEnabled {
-                            DarkDropdown(
-                                id: "webhookKind",
-                                openId: $openDropdownId,
-                                selection: $vm.config.webhookKind,
-                                options: WebhookKind.allCases.map { ($0, $0.label(for: lang)) }
-                            )
-
-                            if !vm.maskedWebhookPreview.isEmpty {
-                                Text(vm.maskedWebhookPreview)
-                                    .font(.system(size: 10, design: .monospaced))
-                                    .foregroundColor(ThemeA.textMuted)
-                            }
-
-                            SecureField(L10n.webhookPlaceholder(lang), text: $vm.webhookURLDraft)
-                                .textFieldStyle(.plain)
-                                .font(.system(size: 11.5, design: .monospaced))
-                                .foregroundColor(ThemeA.textPrimary)
-                                .padding(.horizontal, 9)
-                                .padding(.vertical, 6)
-                                .background(ThemeA.recessedBg)
-                                .overlay(RoundedRectangle(cornerRadius: 7).stroke(ThemeA.hairline, lineWidth: 1))
-                                .clipShape(RoundedRectangle(cornerRadius: 7))
-
-                            HStack {
-                                Spacer()
-                                Button(action: { vm.testWebhookNow() }) {
-                                    Label(L10n.testPush(lang), systemImage: "paperplane")
-                                        .font(.system(size: 11.5, weight: .medium))
-                                        .foregroundColor(ThemeA.textPrimary)
-                                        .padding(.horizontal, 11)
-                                        .padding(.vertical, 6)
-                                        .background(Color.white.opacity(0.05))
-                                        .overlay(RoundedRectangle(cornerRadius: 7).stroke(ThemeA.hairline, lineWidth: 1))
-                                        .clipShape(RoundedRectangle(cornerRadius: 7))
-                                }
-                                .buttonStyle(TactilePressStyle())
-                            }
-                        }
-                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 12)
+                    .id("settingsTop")
                 }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 12)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .clipped()
+                .onAppear { scroll.scrollTo("settingsTop", anchor: .top) }
+
+                hairlineDivider
+                settingsSaveBar(scroll)
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-
-            hairlineDivider
-
-            // Sticky bottom save bar
-            HStack(spacing: 10) {
-                if !vm.settingsStatusMsg.isEmpty {
-                    Text(vm.settingsStatusMsg)
-                        .font(.system(size: 10.5))
-                        .foregroundColor(vm.settingsStatusIsError ? ThemeA.coralRed : ThemeA.emerald)
-                        .lineLimit(2)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                } else {
-                    Spacer()
-                }
-
-                // Morphing Save Button (Idle -> Saved)
-                Button(action: { vm.saveSettingsAndSecrets() }) {
-                    Label(
-                        vm.saveFeedbackActive ? L10n.savedFeedback(lang) : L10n.saveSettings(lang),
-                        systemImage: vm.saveFeedbackActive ? "checkmark.circle.fill" : "checkmark"
-                    )
-                    .font(.system(size: 11.5, weight: .semibold))
-                    .foregroundColor(.white)
-                    .padding(.horizontal, 13)
-                    .padding(.vertical, 6)
-                    .background(
-                        LinearGradient(
-                            colors: vm.saveFeedbackActive
-                                ? [ThemeA.emerald, Color(red: 22/255, green: 163/255, blue: 74/255)]
-                                : [ThemeA.cobalt, Color(red: 37/255, green: 99/255, blue: 235/255)],
-                            startPoint: .top,
-                            endPoint: .bottom
-                        )
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 7)
-                            .stroke(Color.white.opacity(0.22), lineWidth: 0.75)
-                    )
-                    .clipShape(RoundedRectangle(cornerRadius: 7))
-                    .animation(reduceMotion ? nil : .easeOut(duration: 0.2), value: vm.saveFeedbackActive)
-                }
-                .buttonStyle(TactilePressStyle())
-            }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 9)
-            .background(ThemeA.recessedBg.opacity(0.6))
         }
+    }
+
+    private func languageSettings(_ scroll: ScrollViewProxy) -> some View {
+        VStack(alignment: .leading, spacing: 7) {
+            HStack {
+                sectionLabel(icon: "globe", title: L10n.languageSection(lang), count: 0, color: ThemeA.cobaltText)
+                Spacer()
+                Text(L10n.languageHint(mode: vm.config.languageMode, country: vm.config.detectedIPCountry,
+                                       effective: lang, lang: lang))
+                    .font(.system(size: 10))
+                    .foregroundStyle(ThemeA.textSecondary)
+                    .lineLimit(1)
+            }
+
+            DarkDropdown(
+                id: "language",
+                label: L10n.languageSection(lang),
+                openId: $vm.openSettingsDropdownID,
+                selection: Binding(get: { vm.config.languageMode }, set: { vm.setLanguageMode($0) }),
+                options: [
+                    (LanguageMode.auto, L10n.languageAuto(lang)),
+                    (LanguageMode.zhHans, L10n.languageZh(lang)),
+                    (LanguageMode.en, L10n.languageEn(lang))
+                ],
+                scroll: scroll
+            )
+        }
+    }
+
+    private var lmemorySettings: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            sectionLabel(icon: "brain.head.profile", title: L10n.lmemorySection(lang), count: 0, color: ThemeA.cobaltText)
+
+            if let env = vm.detectedEnv {
+                LazyVGrid(columns: [GridItem(.flexible(), spacing: 7), GridItem(.flexible(), spacing: 7)], spacing: 7) {
+                    ForEach(env.agents, content: agentStatusCard)
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text(L10n.vaultPathLabel(lang))
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(ThemeA.textSecondary)
+                    .accessibilityHidden(true)
+                settingsInput(.vaultPath, label: L10n.vaultPathLabel(lang)) {
+                    TextField("", text: $vm.config.vaultPath)
+                }
+            }
+
+            HStack(spacing: 7) {
+                SettingsButton(
+                    title: vm.isDeploying ? L10n.deploying(lang) : L10n.backupAndDeploy(lang),
+                    icon: "arrow.down.circle",
+                    action: { vm.runOneClickDeploy() }
+                )
+                .disabled(vm.isDeploying)
+
+                SettingsButton(title: L10n.redetect(lang), icon: "viewfinder", action: vm.prepareOnboarding)
+                    .help(L10n.redetectHelp(lang))
+            }
+
+            if !vm.deployResults.isEmpty {
+                VStack(alignment: .leading, spacing: 4) {
+                    ForEach(vm.deployResults) { r in
+                        HStack(spacing: 5) {
+                            Image(systemName: r.status == "ok" ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                                .font(.system(size: 10))
+                                .foregroundColor(r.status == "ok" ? ThemeA.emerald : ThemeA.amber)
+                            Text("\(r.agent): \(r.message)")
+                                .font(.system(size: 10.5))
+                                .foregroundColor(ThemeA.textSecondary)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func agentStatusCard(_ agent: AgentDetection) -> some View {
+        let status = L10n.agentConnectionStatus(agent, lang)
+        let color = agent.lmemoryConnected ? ThemeA.emerald : (agent.installed ? ThemeA.amber : ThemeA.textSecondary)
+        return HStack(spacing: 5) {
+            Text(agent.displayName)
+                .font(.system(size: 11.5, weight: .medium))
+                .lineLimit(1)
+                .truncationMode(.tail)
+            Spacer(minLength: 4)
+            Text(status)
+                .font(.system(size: 9.5, weight: .semibold))
+                .foregroundStyle(color)
+                .lineLimit(1)
+                .fixedSize()
+                .padding(.horizontal, 5)
+                .padding(.vertical, 1)
+                .background(color.opacity(0.09), in: RoundedRectangle(cornerRadius: 4))
+                .overlay(RoundedRectangle(cornerRadius: 4).strokeBorder(color.opacity(0.28)))
+            Circle().fill(color).frame(width: 6, height: 6)
+        }
+        .foregroundStyle(ThemeA.textPrimary)
+        .padding(.horizontal, 9)
+        .frame(minHeight: 28)
+        .background(.white.opacity(0.03), in: RoundedRectangle(cornerRadius: 7))
+        .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(ThemeA.controlBorder))
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(agent.displayName)
+        .accessibilityValue(status)
+    }
+
+    private func dndDisplaySettings(_ scroll: ScrollViewProxy) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            sectionLabel(icon: "moon.zzz", title: L10n.dndScreenSection(lang), count: 0, color: ThemeA.cobaltText)
+                .padding(.bottom, 3)
+
+            DarkCheckbox(title: L10n.focusDND(lang), isOn: $vm.config.focusMode)
+            DarkCheckbox(title: L10n.scheduledDND(lang), isOn: $vm.config.dndEnabled)
+
+            if vm.config.dndEnabled {
+                HStack(spacing: 7) {
+                    settingsInput(.dndStart, label: L10n.dndStartLabel(lang)) {
+                        TextField("22:00", text: $vm.config.dndStart)
+                    }
+                    .frame(width: 66)
+
+                    Image(systemName: "arrow.right")
+                        .font(.system(size: 10))
+                        .foregroundStyle(ThemeA.textSecondary)
+                        .accessibilityHidden(true)
+
+                    settingsInput(.dndEnd, label: L10n.dndEndLabel(lang)) {
+                        TextField("08:30", text: $vm.config.dndEnd)
+                    }
+                    .frame(width: 66)
+                }
+                if !vm.dndErrorMsg.isEmpty {
+                    Text(vm.dndErrorMsg)
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(ThemeA.coralRed)
+                }
+            }
+
+            let screenOptions: [(String, String)] = [("all", L10n.allScreens(lang))] + NSScreen.screens.map { screen in
+                let id = (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value ?? 0
+                return ("locked:\(id)", L10n.lockedScreen(screen.localizedName, lang))
+            }
+            DarkDropdown(id: "screenMode", label: L10n.screenModeLabel(lang), openId: $vm.openSettingsDropdownID,
+                         selection: $vm.config.screenMode, options: screenOptions, scroll: scroll)
+                .padding(.top, 3)
+        }
+    }
+
+    private func webhookSettings(_ scroll: ScrollViewProxy) -> some View {
+        VStack(alignment: .leading, spacing: 7) {
+            sectionLabel(icon: "paperplane", title: L10n.pushSection(lang), count: 0, color: ThemeA.cobaltText)
+            DarkCheckbox(title: "Webhook", isOn: $vm.config.webhookEnabled)
+
+            if vm.config.webhookEnabled {
+                DarkDropdown(id: "webhookKind", label: L10n.webhookKindLabel(lang), openId: $vm.openSettingsDropdownID,
+                             selection: $vm.config.webhookKind,
+                             options: WebhookKind.allCases.map { ($0, $0.label(for: lang)) }, scroll: scroll)
+
+                if !vm.maskedWebhookPreview.isEmpty {
+                    Text(vm.maskedWebhookPreview)
+                        .font(.system(size: 10, design: .monospaced))
+                        .foregroundStyle(ThemeA.textSecondary)
+                }
+            }
+
+            if vm.config.webhookEnabled || vm.settingsErrorField == .webhookURL {
+                settingsInput(.webhookURL, label: "Webhook URL") {
+                    SecureField(L10n.webhookPlaceholder(lang), text: $vm.webhookURLDraft)
+                }
+            }
+
+            if vm.config.webhookEnabled {
+                HStack {
+                    Spacer()
+                    SettingsButton(title: L10n.testPush(lang), icon: "paperplane") {
+                        if !vm.testWebhookNow() { revealSettingsError(scroll) }
+                    }
+                }
+            }
+        }
+    }
+
+    private func settingsInput<Content: View>(_ field: SettingsField, label: String, @ViewBuilder input: () -> Content) -> some View {
+        input()
+            .textFieldStyle(.plain)
+            .focused($settingsFieldFocus, equals: field)
+            .accessibilityLabel(label)
+            .font(.system(size: 11.5, design: .monospaced))
+            .foregroundStyle(ThemeA.textPrimary)
+            .padding(.horizontal, 9)
+            .frame(minHeight: 26)
+            .background(ThemeA.recessedBg, in: RoundedRectangle(cornerRadius: 7))
+            .overlay {
+                RoundedRectangle(cornerRadius: 7)
+                    .strokeBorder(settingsFieldFocus == field ? ThemeA.cobalt : ThemeA.controlBorder)
+                    .allowsHitTesting(false)
+            }
+            .id(field)
+    }
+
+    private func revealSettingsError(_ scroll: ScrollViewProxy) {
+        guard let field = vm.settingsErrorField else { return }
+        vm.openSettingsDropdownID = nil
+        DispatchQueue.main.async {
+            guard activeTab == 2, vm.settingsErrorField == field else { return }
+            scroll.scrollTo(field, anchor: .center)
+            settingsFieldFocus = field
+        }
+    }
+
+    private func settingsSaveBar(_ scroll: ScrollViewProxy) -> some View {
+        HStack(spacing: 10) {
+            if !vm.settingsStatusMsg.isEmpty {
+                Text(vm.settingsStatusMsg)
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(vm.settingsStatusIsError ? ThemeA.coralRed : ThemeA.emerald)
+                    .lineLimit(2)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            } else {
+                Spacer()
+            }
+
+            Button(action: {
+                if !vm.saveSettingsAndSecrets() { revealSettingsError(scroll) }
+            }) {
+                Label(
+                    vm.saveFeedbackActive ? L10n.savedFeedback(lang) : L10n.saveSettings(lang),
+                    systemImage: vm.saveFeedbackActive ? "checkmark.circle.fill" : "checkmark"
+                )
+                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundStyle(.white)
+                .padding(.horizontal, 13)
+                .frame(minHeight: 27)
+                .background(
+                    LinearGradient(
+                        colors: vm.saveFeedbackActive
+                            ? [ThemeA.emerald, Color(red: 22/255, green: 163/255, blue: 74/255)]
+                            : [Color(red: 37/255, green: 99/255, blue: 235/255),
+                               Color(red: 29/255, green: 78/255, blue: 216/255)],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    ),
+                    in: RoundedRectangle(cornerRadius: 7)
+                )
+                .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(.white.opacity(0.22), lineWidth: 0.75))
+                .animation(reduceMotion ? nil : .easeOut(duration: 0.2), value: vm.saveFeedbackActive)
+            }
+            .buttonStyle(TactilePressStyle())
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 7)
+        .background(ThemeA.recessedBg.opacity(0.6))
     }
 
     // MARK: - Footer Bar
 
     private var footerBar: some View {
         HStack(spacing: 8) {
-            Circle()
-                .fill(vm.health.state == .healthy ? ThemeA.emerald : (vm.health.state == .failed ? ThemeA.coralRed : ThemeA.amber))
-                .frame(width: 7, height: 7)
             Button(action: {
-                if vm.health.state == .missing {
+                if vm.health.state == .missing || vm.health.logPath.isEmpty {
                     switchTab(2)
-                } else if !vm.health.logPath.isEmpty {
+                } else {
                     vm.openFileSafely(vm.health.logPath)
                 }
             }) {
-                Text(L10n.lmemoryHealthLabel(vm.health.state, lang))
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundColor(ThemeA.textSecondary)
+                HStack(spacing: 5) {
+                    Circle()
+                        .fill(vm.health.state == .healthy ? ThemeA.emerald : (vm.health.state == .failed ? ThemeA.coralRed : ThemeA.amber))
+                        .frame(width: 6, height: 6)
+                    Text(L10n.lmemoryHealthLabel(vm.health.state, lang))
+                        .font(.system(size: 10.5, weight: .medium))
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 8, weight: .semibold))
+                }
+                .foregroundStyle(healthHovered ? ThemeA.textPrimary : ThemeA.textSecondary)
+                .padding(.horizontal, 7)
+                .frame(height: 21)
+                .background(.white.opacity(healthHovered ? 0.09 : 0.035), in: RoundedRectangle(cornerRadius: 6))
+                .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(healthHovered ? ThemeA.controlBorder : ThemeA.outerBorder))
+                .contentShape(RoundedRectangle(cornerRadius: 6))
             }
             .buttonStyle(TactilePressStyle())
+            .onHover { healthHovered = $0 }
             .help(L10n.healthTooltip(vm.health, lang))
+            .accessibilityLabel(L10n.lmemoryHealthLabel(vm.health.state, lang))
 
             Spacer()
 
             if !vm.todoMarkdownPath.isEmpty {
                 Button(action: { vm.openFileSafely(vm.todoMarkdownPath) }) {
                     HStack(spacing: 4) {
-                        Text("每日待办.md")
+                        Text(L10n.dailyTodoFileLabel(lang))
                             .font(.system(size: 10.5, weight: .medium))
                         Image(systemName: "arrow.up.right")
                             .font(.system(size: 9.5, weight: .semibold))
@@ -1810,7 +1982,7 @@ struct MainOverlayView: View {
             }
         }
         .padding(.horizontal, 16)
-        .padding(.vertical, 8.5)
+        .padding(.vertical, 7)
         .background(ThemeA.barBg)
     }
 
@@ -1879,158 +2051,239 @@ struct MainOverlayView: View {
 
 // MARK: - Theme-Matched Custom Controls (No Native Aqua Widgets)
 
-private struct DarkCheckbox: View {
+private struct SettingsButton: View {
     let title: String
-    @Binding var isOn: Bool
+    let icon: String
+    let action: () -> Void
 
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @FocusState private var focused: Bool
     @State private var hovered = false
 
     var body: some View {
-        Button(action: {
-            if reduceMotion {
-                isOn.toggle()
-            } else {
-                withAnimation(.easeOut(duration: 0.14)) {
-                    isOn.toggle()
-                }
-            }
-        }) {
-            HStack(spacing: 8) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 4.5, style: .continuous)
-                        .fill(isOn ? ThemeA.cobalt : ThemeA.recessedBg)
-                        .frame(width: 15, height: 15)
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 4.5, style: .continuous)
-                                .stroke(isOn ? ThemeA.cobalt.opacity(0.85) : (hovered ? Color.white.opacity(0.24) : ThemeA.outerBorder), lineWidth: 1)
-                        )
-                    if isOn {
-                        Image(systemName: "checkmark")
-                            .font(.system(size: 9, weight: .bold))
-                            .foregroundColor(.white)
-                    }
-                }
-
-                Text(title)
-                    .font(.system(size: 11.5, weight: .medium))
-                    .foregroundColor(ThemeA.textPrimary)
-
-                Spacer()
-            }
-            .padding(.vertical, 2)
-            .contentShape(Rectangle())
+        Button(action: action) {
+            Label(title, systemImage: icon)
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundStyle(ThemeA.textPrimary)
+                .padding(.horizontal, 10)
+                .frame(minHeight: 26)
+                .background(.white.opacity(hovered ? 0.10 : 0.055), in: RoundedRectangle(cornerRadius: 7))
+                .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(focused ? ThemeA.cobalt : ThemeA.controlBorder))
+                .contentShape(RoundedRectangle(cornerRadius: 7))
         }
-        .buttonStyle(TactilePressStyle(scale: 0.99))
+        .buttonStyle(TactilePressStyle())
+        .focused($focused)
         .onHover { hovered = $0 }
     }
 }
 
+private struct DarkCheckbox: View {
+    let title: String
+    @Binding var isOn: Bool
+
+    var body: some View {
+        Toggle(title, isOn: $isOn)
+            .toggleStyle(DarkCheckboxStyle())
+    }
+}
+
+private struct DarkCheckboxStyle: ToggleStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        DarkCheckboxRow(configuration: configuration)
+    }
+}
+
+private struct DarkCheckboxRow: View {
+    let configuration: ToggleStyle.Configuration
+
+    @FocusState private var focused: Bool
+    @State private var hovered = false
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 4)
+        Button(action: { configuration.isOn.toggle() }) {
+            HStack(spacing: 8) {
+                shape
+                    .fill(configuration.isOn ? ThemeA.cobalt : ThemeA.recessedBg)
+                    .frame(width: 15, height: 15)
+                    .overlay(shape.strokeBorder(configuration.isOn ? ThemeA.cobalt : ThemeA.controlBorder))
+                    .overlay {
+                        if configuration.isOn {
+                            Image(systemName: "checkmark")
+                                .font(.system(size: 9, weight: .bold))
+                                .foregroundStyle(.white)
+                        }
+                    }
+
+                configuration.label
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(ThemeA.textPrimary)
+
+                Spacer(minLength: 0)
+            }
+            .frame(minHeight: 24)
+            .background(hovered ? .white.opacity(0.045) : .clear, in: RoundedRectangle(cornerRadius: 5))
+            .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(focused ? ThemeA.cobalt : .clear))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(TactilePressStyle(scale: 0.99))
+        .focused($focused)
+        .onHover { hovered = $0 }
+        .accessibilityRepresentation {
+            Toggle(isOn: configuration.$isOn) { configuration.label }
+                .toggleStyle(.checkbox)
+        }
+    }
+}
+
 private struct DarkDropdown<Value: Hashable>: View {
+    private enum FocusTarget: Hashable {
+        case trigger, option(Value)
+    }
+
     let id: String
+    let label: String
     @Binding var openId: String?
     @Binding var selection: Value
     let options: [(value: Value, label: String)]
+    let scroll: ScrollViewProxy
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var hoveredIndex: Int? = nil
+    @FocusState private var focus: FocusTarget?
+    @State private var hoveredOption: Value?
     @State private var triggerHovered = false
 
     private var isOpen: Bool { openId == id }
-    private var currentLabel: String {
-        options.first(where: { $0.value == selection })?.label ?? options.first?.label ?? ""
+    private var currentOption: (value: Value, label: String)? {
+        options.first(where: { $0.value == selection }) ?? options.first
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
-            Button(action: {
-                let toggle = {
-                    openId = isOpen ? nil : id
-                }
-                if reduceMotion {
-                    toggle()
-                } else {
-                    withAnimation(.easeInOut(duration: 0.16)) {
-                        toggle()
-                    }
-                }
-            }) {
+            Button(action: toggle) {
                 HStack(spacing: 8) {
-                    Text(currentLabel)
+                    Text(currentOption?.label ?? "")
                         .font(.system(size: 11.5, weight: .medium))
-                        .foregroundColor(ThemeA.textPrimary)
-                        .lineLimit(1)
-                    Spacer()
+                        .foregroundStyle(ThemeA.textPrimary)
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 4)
                     Image(systemName: "chevron.down")
                         .font(.system(size: 9.5, weight: .semibold))
-                        .foregroundColor(ThemeA.textSecondary)
+                        .foregroundStyle(ThemeA.textSecondary)
                         .rotationEffect(.degrees(isOpen ? 180 : 0))
                         .animation(reduceMotion ? nil : .easeInOut(duration: 0.16), value: isOpen)
                 }
                 .padding(.horizontal, 10)
-                .padding(.vertical, 6.5)
-                .background(ThemeA.recessedBg)
-                .overlay(
-                    RoundedRectangle(cornerRadius: 7, style: .continuous)
-                        .stroke(isOpen ? ThemeA.cobalt.opacity(0.65) : (triggerHovered ? Color.white.opacity(0.2) : ThemeA.outerBorder), lineWidth: 1)
-                )
-                .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                .padding(.vertical, 4)
+                .frame(minHeight: 26)
+                .background(ThemeA.recessedBg, in: RoundedRectangle(cornerRadius: 7))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 7).strokeBorder(
+                        isOpen || focus == .trigger ? ThemeA.cobalt : (triggerHovered ? .white.opacity(0.28) : ThemeA.controlBorder)
+                    )
+                }
                 .contentShape(RoundedRectangle(cornerRadius: 7))
             }
             .buttonStyle(TactilePressStyle(scale: 0.99))
+            .focused($focus, equals: .trigger)
+            .onKeyPress(.return) { toggle(); return .handled }
+            .onKeyPress(.downArrow) { moveFocus(1) }
+            .onKeyPress(.upArrow) { moveFocus(-1) }
             .onHover { triggerHovered = $0 }
+            .accessibilityLabel(label)
+            .accessibilityValue(currentOption?.label ?? "")
+            .help(currentOption?.label ?? label)
 
             if isOpen {
                 VStack(spacing: 1) {
-                    ForEach(Array(options.enumerated()), id: \.offset) { idx, opt in
-                        let isSelected = opt.value == selection
-                        Button(action: {
-                            selection = opt.value
-                            if reduceMotion {
-                                openId = nil
-                            } else {
-                                withAnimation(.easeInOut(duration: 0.14)) {
-                                    openId = nil
-                                }
-                            }
-                        }) {
-                            HStack(spacing: 8) {
-                                Text(opt.label)
-                                    .font(.system(size: 11.5, weight: isSelected ? .semibold : .medium))
-                                    .foregroundColor(isSelected ? ThemeA.cobaltText : ThemeA.textPrimary)
-                                    .lineLimit(1)
-                                Spacer()
-                                if isSelected {
-                                    Image(systemName: "checkmark")
-                                        .font(.system(size: 9.5, weight: .bold))
-                                        .foregroundColor(ThemeA.cobaltText)
-                                }
-                            }
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 6)
-                            .background(
-                                isSelected
-                                    ? ThemeA.cobaltSoft
-                                    : (hoveredIndex == idx ? Color.white.opacity(0.05) : Color.clear)
-                            )
-                            .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .onHover { hovered in
-                            hoveredIndex = hovered ? idx : (hoveredIndex == idx ? nil : hoveredIndex)
-                        }
-                    }
+                    ForEach(options, id: \.value, content: optionRow)
                 }
                 .padding(4)
-                .background(ThemeA.barBg)
-                .overlay(
-                    RoundedRectangle(cornerRadius: 7, style: .continuous)
-                        .stroke(ThemeA.outerBorder, lineWidth: 1)
-                )
-                .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
-                .transition(reduceMotion ? .identity : .opacity.combined(with: .move(edge: .top)))
+                .background(ThemeA.dropdownBg, in: RoundedRectangle(cornerRadius: 8))
+                .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(ThemeA.controlBorder))
+                .shadow(color: .black.opacity(0.28), radius: 7, y: 3)
+                .onAppear {
+                    if let option = currentOption {
+                        scroll.scrollTo(FocusTarget.option(option.value))
+                    }
+                }
             }
         }
+        .onChange(of: openId) { oldValue, newValue in
+            if oldValue == id && newValue == nil {
+                focus = .trigger
+            }
+        }
+        .onChange(of: focus) { _, target in
+            if let target, case .option = target { scroll.scrollTo(target) }
+        }
+    }
+
+    private func toggle() {
+        openId = isOpen ? nil : id
+        focus = .trigger
+    }
+
+    private func moveFocus(_ direction: Int) -> KeyPress.Result {
+        guard let current = currentOption else { return .ignored }
+        if !isOpen { openId = id }
+        if case .option(let value) = focus,
+           let index = options.firstIndex(where: { $0.value == value }),
+           options.indices.contains(index + direction) {
+            focus = .option(options[index + direction].value)
+        } else if focus == .trigger {
+            let value = current.value
+            DispatchQueue.main.async {
+                if isOpen && focus == .trigger { focus = .option(value) }
+            }
+        }
+        return .handled
+    }
+
+    private func optionRow(_ option: (value: Value, label: String)) -> some View {
+        let isSelected = option.value == selection
+        let target = FocusTarget.option(option.value)
+        let shape = RoundedRectangle(cornerRadius: 5)
+        return Button(action: { select(option.value) }) {
+            HStack(spacing: 8) {
+                Text(option.label)
+                    .font(.system(size: 11.5, weight: isSelected ? .semibold : .medium))
+                    .foregroundStyle(isSelected ? ThemeA.cobaltText : ThemeA.textPrimary)
+                    .lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 4)
+                if isSelected {
+                    Image(systemName: "checkmark")
+                        .font(.system(size: 9.5, weight: .bold))
+                        .foregroundStyle(ThemeA.cobaltText)
+                }
+            }
+            .padding(.horizontal, 9)
+            .padding(.vertical, 3)
+            .frame(minHeight: 22)
+            .background(isSelected ? ThemeA.cobaltSoft : (hoveredOption == option.value ? .white.opacity(0.065) : .clear), in: shape)
+            .overlay(shape.strokeBorder(focus == target ? ThemeA.cobalt : .clear))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .focused($focus, equals: target)
+        .onKeyPress(.return) {
+            select(option.value)
+            return .handled
+        }
+        .onKeyPress(.downArrow) { moveFocus(1) }
+        .onKeyPress(.upArrow) { moveFocus(-1) }
+        .onHover { hovered in
+            if hovered { hoveredOption = option.value }
+            else if hoveredOption == option.value { hoveredOption = nil }
+        }
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
+        .help(option.label)
+        .id(target)
+    }
+
+    private func select(_ value: Value) {
+        selection = value
+        openId = nil
     }
 }
