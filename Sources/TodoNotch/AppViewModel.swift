@@ -788,6 +788,26 @@ final class AppViewModel: ObservableObject {
         }
     }
 
+    func openCodexTodoThread(_ dispatch: TodoDispatchRecord) async {
+        guard dispatch.agent == "codex",
+              let url = DesktopNavigationRules.codexThreadURL(sessionId: dispatch.sessionId) else { return }
+        let (_, outcome) = await DesktopTaskNavigation.openCodexLink(url)
+        guard outcome != .cancelled else { return }
+        guard outcome == .accepted else {
+            showInlineNotice(L10n.codexTodoThreadOpenFailed(outcome, activeLanguage))
+            return
+        }
+        let current = dispatchesByKey[dispatch.todoKey].flatMap { $0.sessionId == dispatch.sessionId ? $0 : nil }
+        let active = dispatchesByKey.values.first {
+            $0.agent == "codex" && $0.sessionId.caseInsensitiveCompare(dispatch.sessionId) == .orderedSame
+                && ($0.status == .running || $0.status == .stopping)
+        }
+        if let record = active ?? current, let message = L10n.codexTodoThreadNotice(record, activeLanguage) {
+            showDesktopNavigationToast(title: L10n.openCodexTodoThread(activeLanguage), message: message,
+                                       presentation: .warningToast)
+        }
+    }
+
     private func loadConversationTurnsAsync(for item: TodoItem, dispatch: TodoDispatchRecord?) {
         let vault = config.vaultPath
         let todoKey = item.todoKey
@@ -1083,11 +1103,16 @@ final class AppViewModel: ObservableObject {
 
     private func noteAdmit(_ outcome: LocalAdmitResult, taskKey: String, parentEventId: String?) {
         if let parentEventId { attemptingRetryEventIds.remove(parentEventId) }
+        let current = store.getTodoDispatch(todoKey: taskKey)
         switch outcome {
         case .admitted:
             break
-        case .alreadyRunning:
-            showInlineNotice(RetryNotices.alreadyRunning(activeLanguage))
+        case .alreadyRunning(let dispatchId):
+            if let current, current.dispatchId == dispatchId, current.status == .needsAttention {
+                showInlineNotice(L10n.todoCardDispatchLabel(current, activeLanguage))
+            } else {
+                showInlineNotice(RetryNotices.alreadyRunning(activeLanguage))
+            }
         case .runnerRejected:
             showInlineNotice(LocalFailureCatalog.sentence(.rejected, lang: activeLanguage))
         case .stale:
@@ -1104,7 +1129,7 @@ final class AppViewModel: ObservableObject {
         case .rejected:
             showInlineNotice(L10n.dispatchHistorySaveFailed(activeLanguage))
         }
-        dispatchesByKey[taskKey] = store.getTodoDispatch(todoKey: taskKey)
+        dispatchesByKey[taskKey] = current
         refreshDispatchHistory()
     }
 
@@ -1469,13 +1494,18 @@ final class AppViewModel: ObservableObject {
 
     private func showDesktopNavigationToast(_ outcome: DesktopNavigationRules.Outcome, source: TaskSource) {
         guard let message = L10n.taskNavigationMessage(outcome, source: source, lang: activeLanguage) else { return }
+        showDesktopNavigationToast(title: L10n.taskNavigationTitle(outcome, activeLanguage), message: message,
+                                   presentation: outcome.presentation)
+    }
+
+    private func showDesktopNavigationToast(title: String, message: String, presentation: DesktopNavigationRules.Presentation) {
         desktopNavigationToastDismissTask?.cancel()
         toastDismissTask?.cancel()
         toastHovered = false
-        desktopNavigationToast = (L10n.taskNavigationTitle(outcome, activeLanguage), message, outcome.presentation)
+        desktopNavigationToast = (title, message, presentation)
         onRequestShowToast?()
         desktopNavigationToastDismissTask = Task { [weak self] in
-            try? await Task.sleep(for: outcome == .needsAccessibility ? .seconds(20) : .seconds(9))
+            try? await Task.sleep(for: presentation == .accessibilityToast ? .seconds(20) : .seconds(9))
             guard !Task.isCancelled else { return }
             self?.dismissDesktopNavigationToast()
         }

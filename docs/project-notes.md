@@ -23,6 +23,7 @@
 | `20261127-blue-violet-ui` | 2026-11-27 18:08 +08:00 | 机器人共享轮换与三处脸部尺寸、设置滚动和 Esc 优先级 | 浮窗、双屏、辅助功能 | TodoNotch-UI-Impl · 蓝紫方案 | 本地 Release，macOS arm64 | 固定证书签名通过，桌面待验 |
 | `20261127-recovery` | 2026-11-27 18:35 +08:00 | 同派发恢复、已提交凭据选择和隔离实机启动 | 派发状态、设置持久化、真机验收 | TodoNotch-UI-Impl R9–R11 | 本地 macOS arm64 | 定向测试通过，真机待验 |
 | 20261129-todo-cross-session | 2026-11-29 16:18 +08:00 | 登记五分钟轮询、待办写入的共用锁和 09:00 接入方式 | 待办文件、定时扫描、验收入口 | 用户确认三项 A 规则 | macOS arm64，本地工作区 | 46 项 Swift 和 Python 自测通过，独立复查 PASS，签名安装与启动/手动轮询实测通过 |
+| 20261129-codex-todo-feedback | 2026-11-29 | 记录 Codex 原会话写入冲突与重试边界 | 普通待办、桌面会话入口 | Codex 待办执行状态与锁提示 | macOS 本地 | 参见功能回归记录 |
 
 ---
 
@@ -30,10 +31,10 @@
 
 | 文档 | 固定路径 | 当前内部版本 |
 |---|---|---|
-| 接口与事件契约 | [docs/api.md](api.md) | `20261129-todo-cross-session` |
-| 本地存储与数据模型 | [docs/database.md](database.md) | `20261129-todo-cross-session` |
-| 项目重大注意事项 | [docs/project-notes.md](project-notes.md) | `20261129-todo-cross-session` |
-| 现有功能与回归清单 | [docs/features-and-regressions.md](features-and-regressions.md) | `20261129-todo-cross-session` |
+| 接口与事件契约 | [docs/api.md](api.md) | `20261129-codex-todo-feedback` |
+| 本地存储与数据模型 | [docs/database.md](database.md) | `20261129-codex-todo-feedback` |
+| 项目重大注意事项 | [docs/project-notes.md](project-notes.md) | `20261129-codex-todo-feedback` |
+| 现有功能与回归清单 | [docs/features-and-regressions.md](features-and-regressions.md) | `20261129-codex-todo-feedback` |
 
 ---
 
@@ -85,3 +86,5 @@
 
 - 端上收到丢失或超时的回执时记录「待确认」，绝不靠 PID 消失断定失败。Codex 使用可归属本轮的原生终态，Antigravity 继续按本轮桥接回执恢复。数据库暂时不可用时保留原文件并阻止本机派发。
 - 安装包和桥接脚本属于两个实际运行入口。源代码改变后需分别校验应用版本和桥接回执协议。隔离验证不访问正常运行库，不连接真实 Agent 或 Webhook。
+
+- 本机 Codex 的 bundle ID 是 `com.openai.codex`，安装包名为 `ChatGPT.app`。26.1120.50957 装机资源将同会话深链解析为原会话导航。写入冲突横幅有独立的「重试」入口，正常派发终态在 app-server 清理后发布。TodoNotch 提示等待本轮结束或重试原会话。

@@ -185,6 +185,11 @@ public enum RetryRules {
             || record.failureCode.isEmpty && legacyUnconfirmedSummaries.contains(record.summary)
     }
 
+    public static func occupiesRunSlot(_ record: TodoDispatchRecord) -> Bool {
+        record.status == .running || record.status == .stopping || record.status == .needsAttention
+            || isUnconfirmed(record)
+    }
+
     public static func requiresConfirmation(
         event: RunEvent, scheduledExternalRisk: Bool, lang: AppLanguage
     ) -> String? {

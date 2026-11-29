@@ -28,26 +28,30 @@ enum DesktopTaskNavigation {
         let workspace = NSWorkspace.shared
         switch task.source {
         case .codex:
-            let bundleID = "com.openai.codex"
             guard let url = Rules.codexURL(nativeId: task.nativeId) else { return (.validation, .invalidTaskId) }
-            guard workspace.urlForApplication(withBundleIdentifier: bundleID) != nil else {
-                return (.applicationLookup, .appNotInstalled)
-            }
-            guard let handler = workspace.urlsForApplications(toOpen: url).first(where: {
-                Bundle(url: $0)?.bundleIdentifier == bundleID
-            }) else { return (.deepLink, .deepLinkRejected) }
-            let options = NSWorkspace.OpenConfiguration()
-            guard !Task.isCancelled else { return (.deepLink, .cancelled) }
-            do {
-                _ = try await workspace.open([url], withApplicationAt: handler, configuration: options)
-                return (.deepLink, .accepted)
-            } catch {
-                return (.deepLink, .deepLinkRejected)
-            }
+            return await openCodexLink(url)
         case .antigravity:
             return await openAntigravityTask(task.nativeId, displayName: task.displayName, workspace: workspace)
         default:
             return (.validation, .unsupportedSource)
+        }
+    }
+
+    static func openCodexLink(_ url: URL) async -> (stage: DesktopNavigationRules.Stage, outcome: DesktopNavigationRules.Outcome) {
+        let workspace = NSWorkspace.shared
+        let bundleID = "com.openai.codex"
+        guard workspace.urlForApplication(withBundleIdentifier: bundleID) != nil else {
+            return (.applicationLookup, .appNotInstalled)
+        }
+        guard let handler = workspace.urlsForApplications(toOpen: url).first(where: {
+            Bundle(url: $0)?.bundleIdentifier == bundleID
+        }) else { return (.deepLink, .deepLinkRejected) }
+        guard !Task.isCancelled else { return (.deepLink, .cancelled) }
+        do {
+            _ = try await workspace.open([url], withApplicationAt: handler, configuration: NSWorkspace.OpenConfiguration())
+            return (.deepLink, .accepted)
+        } catch {
+            return (.deepLink, .deepLinkRejected)
         }
     }
 

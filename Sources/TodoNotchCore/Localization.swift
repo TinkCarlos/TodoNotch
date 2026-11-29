@@ -304,6 +304,43 @@ public enum L10n {
     public static func runTodoNowHelp(_ lang: AppLanguage) -> String {
         lang == .zhHans ? "执行此待办" : "Run this to-do"
     }
+    public static func rerunTodoHelp(_ lang: AppLanguage) -> String {
+        lang == .zhHans ? "再次执行此待办" : "Run this to-do again"
+    }
+    public static func todoCardDispatchLabel(_ dispatch: TodoDispatchRecord?, _ lang: AppLanguage) -> String {
+        guard let dispatch else { return lang == .zhHans ? "未执行" : "Not run" }
+        if RetryRules.isUnconfirmed(dispatch) { return pendingRun(lang) }
+        if dispatch.status == .needsAttention, codexRunEnded(dispatch),
+           dispatch.failureCode.isEmpty || dispatch.failureCode == LocalFailureCode.awaitingUser.rawValue {
+            return lang == .zhHans ? "本轮已结束 · 待处理" : "Run ended · Needs input"
+        }
+        return dispatchStatusLabel(dispatch.status, lang)
+    }
+    public static func openCodexTodoThread(_ lang: AppLanguage) -> String {
+        lang == .zhHans ? "在 Codex 打开" : "Open in Codex"
+    }
+    public static func codexTodoThreadNotice(_ dispatch: TodoDispatchRecord, _ lang: AppLanguage) -> String? {
+        guard dispatch.agent == "codex" else { return nil }
+        if dispatch.status == .running || dispatch.status == .stopping {
+            return lang == .zhHans
+                ? "TodoNotch 本轮仍在运行。若 Codex 提示会话被占用，等本轮结束后点「重试」。"
+                : "TodoNotch is still running this turn. If Codex reports the chat is in use, wait for the run to end, then click Retry."
+        }
+        guard codexRunEnded(dispatch) else { return nil }
+        return lang == .zhHans
+            ? "TodoNotch 本轮已结束。若 Codex 仍提示会话被占用，点「重试」刷新原会话，勿点「创建聊天分支」。"
+            : "The TodoNotch run has ended. If Codex still reports the chat is in use, click Retry to refresh it. Avoid Branch chat."
+    }
+    public static func codexTodoThreadOpenFailed(_ outcome: DesktopNavigationRules.Outcome, _ lang: AppLanguage) -> String {
+        if outcome == .appNotInstalled {
+            return lang == .zhHans ? "未找到已安装的 Codex 桌面应用。" : "The Codex desktop app is not installed."
+        }
+        return lang == .zhHans ? "系统无法打开 Codex 原会话。" : "macOS could not open the original Codex chat."
+    }
+    private static func codexRunEnded(_ dispatch: TodoDispatchRecord) -> Bool {
+        dispatch.agent == "codex" && dispatch.executionStarted && dispatch.pid == 0
+            && dispatch.status != .running && dispatch.status != .stopping && !RetryRules.isUnconfirmed(dispatch)
+    }
     public static func stopTaskHelp(_ lang: AppLanguage) -> String {
         lang == .zhHans ? "停止当前执行的任务" : "Stop running task"
     }

@@ -1146,7 +1146,7 @@ public final class SQLiteStore: @unchecked Sendable {
                 return .blocked(.notLocalFailure)
             }
             if let claimed = failed.retryDispatchId {
-                if let child = dispatchByIdLocked(claimed), occupiesSlot(child) {
+                if let child = dispatchByIdLocked(claimed), RetryRules.occupiesRunSlot(child) {
                     return .alreadyRunning(dispatchId: claimed)
                 }
                 return .stale
@@ -1157,12 +1157,12 @@ public final class SQLiteStore: @unchecked Sendable {
             if RetryRules.isUnconfirmed(failed) {
                 return .blocked(.pendingConfirmation)
             }
-            if let current, occupiesSlot(current) {
+            if let current, RetryRules.occupiesRunSlot(current) {
                 return .alreadyRunning(dispatchId: current.dispatchId)
             }
             if current == nil && newerLocalRoundLocked(than: failed) { return .stale }
             parent = failed
-        } else if let current, occupiesSlot(current) {
+        } else if let current, RetryRules.occupiesRunSlot(current) {
             return .alreadyRunning(dispatchId: current.dispatchId)
         }
         let target = request.validateTarget()
@@ -1219,7 +1219,7 @@ public final class SQLiteStore: @unchecked Sendable {
             return .unchanged
         }
         if matches {
-            guard let live, occupiesSlot(live) else { return .unchanged }
+            guard let live, RetryRules.occupiesRunSlot(live) else { return .unchanged }
             guard updateDispatchStateLocked(record) else { return .failed }
         }
         guard writeTerminalEventLocked(event, prior: prior) else { return .failed }
@@ -1233,11 +1233,6 @@ public final class SQLiteStore: @unchecked Sendable {
         } catch {
             return .failed
         }
-    }
-
-    private func occupiesSlot(_ record: TodoDispatchRecord) -> Bool {
-        record.status == .running || record.status == .stopping || record.status == .needsAttention
-            || RetryRules.isUnconfirmed(record)
     }
 
     private func failureDetail(for raw: String?) -> String? {

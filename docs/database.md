@@ -17,6 +17,7 @@
 | `20261127-blue-violet-ui` | 2026-11-27 18:08 +08:00 | 核对机器人沿用现有运行证据，整组配置在一笔 SQLite 事务内保存 | `run_events`、`todo_dispatches`、`app_settings`；无新增字段或迁移 | TodoNotch-UI-Impl · 蓝紫方案 | 本地源码，macOS arm64 | 临时 SQLite 中间字段失败整组回滚且旧地址保留，已确认开始的桥接回执能够恢复 |
 | `20261127-recovery` | 2026-11-27 18:35 +08:00 | 凭据引用随配置提交，运行恢复同事务更新派发和历史 | `app_settings`、`todo_dispatches`、`run_events` | TodoNotch-UI-Impl R9/R10 | 现有 SQLite v3，macOS arm64 | 子进程强制终止、旧与新凭据读回、同派发及停止令牌定向通过 |
 | 20261129-todo-cross-session | 2026-11-29 16:18 +08:00 | 轮询与发现指纹沿用 app_settings，无 Schema 迁移 | app_settings、audit_logs、每日待办.md | 用户确认三项 A 规则 | macOS arm64，本地工作区 | 46 项 Swift 和 Python 自测通过，独立复查 PASS，签名安装与启动/手动轮询实测通过 |
+| 20261129-codex-todo-feedback | 2026-11-29 | 读取现有派发字段区分已执行和待确认 | todo_dispatches | Codex 待办执行状态与锁提示 | macOS 本地 | 无 Schema 迁移 |
 
 ---
 
@@ -149,3 +150,5 @@ CREATE INDEX IF NOT EXISTS idx_audit_created ON audit_logs (created_at DESC);
 等待用户时记下对应会话的文件位置。恢复只读取此位置之后的新用户消息及回复。旧等待记录用匹配的桥接回执或可靠时间标记恢复读取起点。没有这些证据时，从当前会话文件末尾开始等待新回复。
 
 停止拒绝须匹配当前停止请求标识。普通待办保存身份摘要用于阻止同键的另一条待办被误重试，实际执行读取当前清单。
+
+卡片的「本轮已结束 · 待处理」读取 Codex 现有的 `needs_attention`、`execution_started`、`pid` 和失败分类，排除待确认记录。卡片的「未执行」表示 TodoNotch 当前没有该条待办的本地执行记录，历史裁剪沿用现有规则。

@@ -56,6 +56,12 @@ public enum DesktopNavigationRules {
         return URL(string: "codex://automations/\(nativeId)?automationSource=local")
     }
 
+    public static func codexThreadURL(sessionId: String) -> URL? {
+        // Only persisted thread IDs can navigate here. The same scheme also accepts action routes.
+        guard UUID(uuidString: sessionId) != nil else { return nil }
+        return URL(string: "codex://threads/\(sessionId)")
+    }
+
     public static func detailMatches(_ url: URL, nativeId: String) -> Bool {
         guard isValidNativeId(nativeId) else { return false }
         return URLComponents(url: url, resolvingAgainstBaseURL: false)?.percentEncodedPath == "/sidecars/\(nativeId)"

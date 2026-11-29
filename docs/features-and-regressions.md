@@ -24,6 +24,7 @@
 | `20261127-recovery` | 2026-11-27 18:48 +08:00 | 关闭桥接恢复及未提交推送设置缺口，增加本机隔离验收入口 | AC-UI-20261127、AC-RETRY-04、API-PUSH-02 | TodoNotch-UI-Impl R9–R11 | 本地 macOS arm64 | 27 项定向测试通过；签名、实机验收状态见本轮交接 |
 | `20261129-agy-running-log` | 2026-11-29 17:11 +08:00 | Antigravity 定时任务兼顾 `Triggering command` 与异步 `agentapi new-conversation` 启动后的 `brain/<conversationId>/.../transcript.jsonl` 实时在途判定（在途期间暂缓产出完成事件，`Shutting down`/`Scheduler started` 或超过 10 分钟静默自动解除）；修复定时任务列表行被已被新定时运行超越的旧 `todo_dispatches` 徽标覆盖及外部运行中不显示 `运行中` 徽标的问题；空配置用例改查 `failureCode` | AC-RETRY-04、AC-08、AC-09 | 2026-11-29 审查修复与 17:00 晚班实机验收 | 本地 Release `/Applications/TodoNotch.app`（`PID 38387`），macOS arm64 | 4 组测试 83/83 通过；17:00:09 晚班会话 bd7f72a7 触发后 17:00:26–17:08:14 全程准确保持 running 且零提前误报，17:08:26 收尾后自动恢复 success 并写入完成事件。`x-ai-vertical-daily-evening` 左侧竖条变天蓝，点击播放提示「任务正在执行」且零新增派发，完成事件为 `11-29 17:00 执行完成`（顶部胶囊因库内 8 条未读 `attention` 按 `AC-02` 优先级保持琥珀色） |
 | 20261129-todo-cross-session | 2026-11-29 16:18 +08:00 | 同轮进行消项、进行中注记和新项目发现 | F-BASE-01 / F-BASE-02 | 用户确认三项 A 规则 | macOS arm64，本地工作区 | 46 项 Swift 和 Python 自测通过，独立复查 PASS，签名安装与启动/手动轮询实测通过 |
+| 20261129-codex-todo-feedback | 2026-11-29 | 待办运行状态及 Codex 原会话跳转反馈 | 普通待办 | Codex 待办执行状态与锁提示 | macOS 本地 | 定向测试结果见下文 |
 
 ---
 
@@ -124,3 +125,10 @@
 - 保存为关闭时，未保存和保存失败的开启草稿均为零推送。隔离启动下，用第二个临时 Vault 验证路径草稿修改后，语言切换及勾选仍作用于原隔离样本。
 - 一键部署只在启动时保存选中的 Vault。部署期间另存的路径在部署完成及重新打开时仍可读回。定向用例使用两个临时 Vault 与部署替身。
 - 离屏渲染已核对外接胶囊 86 pt 下 0 的绿色对勾、99、100 与四位数。刘海和外接的实际 0 px 下探、裁切、两屏切换和 VoiceOver 待真机验收。
+
+## Codex 普通待办的执行状态与会话跳转
+
+- 真实未派发样本显示「未执行」和播放图标。已开始且有确认终态的 Codex 待处理样本显示「本轮已结束 · 待处理」，右侧直接打开原会话。仍待用户处理的派发保留占用保护，允许再次执行的历史条目使用再次执行图标。待确认记录使用既有待确认口径。文案、悬停和无障碍名称支持中英文。
+- 在「微信表情包」真实样本卡片右侧或对话抽屉点击「在 Codex 打开」。核对 TodoNotch 跳转提示、同一桌面会话及历史。不重新派发，不创建聊天分支。若桌面仍残留写入冲突提示，使用客户端「重试」。
+- `swift test --filter 'CodexTodoFeedbackTests|DesktopNavigationTests|RetryExecutionTests/(testLegacyUnconfirmedFailureBlocksManualAndRetryAndSurvivesTrim|testSameParentAcrossConnectionsAndEntrypointsLaunchesOnce)'` 覆盖卡片、桌面链接、待确认及重复派发保护。改前实机验证由电脑操作工具拒绝读取 Codex 桌面窗口，有旧锁记录和装机资源证据，未确认同路由是否自动重试。
+- 本机回查：14 项过滤测试零失败。17:09 的签名运行包含本轮已审增量。电脑操作实测 A/B 同屏区分，A 的原会话入口显示运行已结束及重试指引。验收前后 A 的派发记录和审计条目一致。Codex 桌面窗口的工具权限受限，原会话历史及「重试」读回待核对。

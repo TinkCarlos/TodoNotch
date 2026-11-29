@@ -1440,7 +1440,16 @@ struct MainOverlayView: View {
                                     }
                                 }
                             }
-                        } else if let src = item.sources.last {
+                            .layoutPriority(1)
+                        } else {
+                            Text(L10n.todoCardDispatchLabel(nil, lang))
+                                .font(.system(size: 10, weight: .medium))
+                                .foregroundStyle(ThemeA.textSecondary)
+                                .fixedSize()
+                                .layoutPriority(1)
+                        }
+
+                        if dispatch == nil, let src = item.sources.last {
                             Button(action: {
                                 if reduceMotion {
                                     vm.toggleConversationDrawer(for: item)
@@ -1474,13 +1483,23 @@ struct MainOverlayView: View {
 
                         let isStopping = dispatch?.status == .stopping || vm.stoppingKeys.contains(item.todoKey)
                         let canStop = vm.canStopDispatchDirectly(dispatch)
+                        let opensConversation = dispatch?.status == .needsAttention && canOpenCodexConversation(dispatch)
+                        let canRun = dispatch.map(RetryRules.occupiesRunSlot) != true
+                        let ranBefore = dispatch?.executionStarted == true
+                        let runLabel = canRun ? (ranBefore ? L10n.rerunTodoHelp(lang) : L10n.runTodoNowHelp(lang))
+                            : L10n.todoCardDispatchLabel(dispatch, lang)
+                        let runIcon = canRun ? (ranBefore ? "arrow.clockwise" : "play.fill") : "lock"
                         let actionLabel = isStopping ? L10n.stoppingLabel(lang)
-                            : isRunning ? L10n.stopTaskHelp(lang) : L10n.runTodoNowHelp(lang)
+                            : isRunning ? L10n.stopTaskHelp(lang)
+                            : opensConversation ? L10n.openCodexTodoThread(lang) : runLabel
+                        let actionIcon = isStopping ? "hourglass" : isRunning ? "stop.fill"
+                            : opensConversation ? "arrow.up.right.square" : runIcon
                         Button(action: {
                             if isRunning { vm.stopDispatch(forKey: item.todoKey) }
+                            else if opensConversation, let dispatch { Task { await vm.openCodexTodoThread(dispatch) } }
                             else { vm.dispatchTodo(item) }
                         }) {
-                            Image(systemName: isStopping ? "hourglass" : isRunning ? "stop.fill" : "play.fill")
+                            Image(systemName: actionIcon)
                                 .font(.system(size: 9.5, weight: .bold))
                                 .foregroundColor(isRunning ? ThemeA.coralRed : ThemeA.cobaltText)
                                 .frame(width: 24, height: 20)
@@ -1488,10 +1507,10 @@ struct MainOverlayView: View {
                                 .clipShape(RoundedRectangle(cornerRadius: 5))
                         }
                         .buttonStyle(TactilePressStyle())
-                        .disabled(isStopping || (isRunning && !canStop))
+                        .disabled(isStopping || (isRunning ? !canStop : !canRun && !opensConversation))
                         .help(actionLabel)
                         .accessibilityLabel("\(actionLabel) · \(cleanDisplay)")
-                        .accessibilityIdentifier("todo-run-\(item.todoKey)")
+                        .accessibilityIdentifier(opensConversation ? "todo-open-codex-\(item.todoKey)" : "todo-run-\(item.todoKey)")
 
                         Button(action: {
                             withAnimation(reduceMotion ? nil : .spring(response: 0.25, dampingFraction: 0.72)) {
@@ -1539,15 +1558,22 @@ struct MainOverlayView: View {
         }
     }
 
+    private func canOpenCodexConversation(_ dispatch: TodoDispatchRecord?) -> Bool {
+        guard let dispatch, dispatch.agent == "codex" else { return false }
+        return DesktopNavigationRules.codexThreadURL(sessionId: dispatch.sessionId) != nil
+    }
+
     private func todoDispatchPill(dispatch: TodoDispatchRecord, isExpanded: Bool, onTap: @escaping () -> Void) -> some View {
         let isStopping = dispatch.status == .stopping || vm.stoppingKeys.contains(dispatch.todoKey)
         let color = isStopping ? ThemeA.amber : dispatchStatusColor(dispatch.status)
+        let status = isStopping ? L10n.stoppingLabel(lang) : L10n.todoCardDispatchLabel(dispatch, lang)
+        let agent = L10n.speakerAgent(dispatch.agent)
         return Button(action: onTap) {
             HStack(spacing: 4) {
                 Circle()
                     .fill(color)
                     .frame(width: 5.5, height: 5.5)
-                Text("\(isStopping ? L10n.stoppingLabel(lang) : dispatchStatusText(dispatch)) · \(L10n.speakerAgent(dispatch.agent))")
+                Text("\(status) · \(agent)")
                     .font(.system(size: 10, weight: .semibold))
                     .lineLimit(1)
                 Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
@@ -1562,6 +1588,7 @@ struct MainOverlayView: View {
         }
         .buttonStyle(TactilePressStyle())
         .help(L10n.viewConversationHelp(lang))
+        .accessibilityLabel("\(status) · \(agent)")
     }
 
     private func todoConversationDrawer(item: TodoItem, dispatch: TodoDispatchRecord?) -> some View {
@@ -1626,6 +1653,15 @@ struct MainOverlayView: View {
                         .foregroundColor(ThemeA.textMuted)
                 }
                 Spacer()
+                if let dispatch, canOpenCodexConversation(dispatch) {
+                    Button(L10n.openCodexTodoThread(lang)) {
+                        Task { await vm.openCodexTodoThread(dispatch) }
+                    }
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundColor(ThemeA.cobaltText)
+                    .buttonStyle(TactilePressStyle())
+                    .accessibilityIdentifier("todo-open-codex-drawer-\(item.todoKey)")
+                }
                 Button(action: { vm.openConversationFile(for: item) }) {
                     HStack(spacing: 3.5) {
                         Text(L10n.openFullTranscript(lang))

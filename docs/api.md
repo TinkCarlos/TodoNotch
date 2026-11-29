@@ -18,6 +18,7 @@
 | `20261127-blue-violet-ui` | 2026-11-27 18:08 +08:00 | 测试推送先通过设置校验、凭据检查和配置写入 | API-PUSH-02 | TodoNotch-UI-Impl · 蓝紫方案 | 本地源码，macOS arm64 | 隔离发送替身验证通过，真实外推待授权 |
 | `20261127-recovery` | 2026-11-27 18:43 +08:00 | 推送统一读取已提交设置，当前属主的同轮运行回执解除待确认 | API-PUSH-02、API-LOCAL-DISPATCH | TodoNotch-UI-Impl R9/R10 | 本地 macOS arm64 | 隔离子进程中断、桥接心跳恢复和三种推送入口通过 |
 | 20261129-todo-cross-session | 2026-11-29 16:18 +08:00 | 盘中采证、核验 JSON 和受锁提交入口 | F-BASE-01 / F-BASE-02 | 用户确认三项 A 规则 | macOS arm64，本地工作区 | 46 项 Swift 和 Python 自测通过，独立复查 PASS，签名安装与启动/手动轮询实测通过 |
+| 20261129-codex-todo-feedback | 2026-11-29 | 新增普通待办的 Codex 原会话入口及状态反馈 | API-LOCAL-DISPATCH | Codex 待办执行状态与锁提示 | macOS 本地 | 参见功能回归记录 |
 
 ---
 
@@ -94,6 +95,7 @@ TodoNotch 为**纯本地 macOS 原生桌面应用**，不暴露公网 HTTP 监�
 ## 5. 手动执行和桌面定位（API-LOCAL-DISPATCH）
 
 - 「未完成」和「定时任务」的手动运行创建一个 `dispatch_id`。等候、停止、结果都使用同一标识。停止已完成的运行时，保留 Agent 已确认的终态。
+- 普通待办的「在 Codex 打开」将派发记录中的完整会话 UUID 交给注册了 `codex://threads/<id>` 的 Codex 桌面应用。系统接受 URL 只证明已交接，界面是否恢复原会话由 Codex 决定。该入口不派发、不发送消息、不创建分支。
 - Codex 使用 `app-server` 非临时会话。收到停止后等待真实 `turnId`，发出 `turn/interrupt`，按 `turn/completed` 的 `interrupted` 确认停止。提交后丢失回执或超时显示「待确认」，不会重新派发。回写使用实际 thread ID 和原生 rollout 路径。
 - Antigravity 桌面桥把开始请求写入 `bridge/requests/<dispatch_id>.json`，把停止请求写入 `bridge/stops/<dispatch_id>.json`（UUID 文件名、原子写入）。启动和停止都绑定接收请求的桥接实例。桥接调用原生会话停止接口，按 `bridge/results/<dispatch_id>.json` 回写状态、会话 ID、桥接实例及本次停止请求 ID。拒绝停止时保持运行状态并回传对应错误。桥接断开且无最终回执时保留会话并显示待确认。
 - 待确认的当前派发收到健康属主的同轮 `running` 回执后恢复显示。真实停止还在等待时保留停止状态，只有匹配原停止请求的拒绝才解除该状态。恢复过程只回写本机数据。
