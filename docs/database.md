@@ -19,6 +19,7 @@
 | 20261129-todo-cross-session | 2026-11-29 16:18 +08:00 | 轮询与发现指纹沿用 app_settings，无 Schema 迁移 | app_settings、audit_logs、每日待办.md | 用户确认三项 A 规则 | macOS arm64，本地工作区 | 46 项 Swift 和 Python 自测通过，独立复查 PASS，签名安装与启动/手动轮询实测通过 |
 | 20261129-codex-todo-feedback | 2026-11-29 | 读取现有派发字段区分已执行和待确认 | todo_dispatches | Codex 待办执行状态与锁提示 | macOS 本地 | 无 Schema 迁移 |
 | `20261129-unread-attention-clear` | 2026-11-29 17:38 +08:00 | `SQLiteStore.listUnreadAlertEvents` 全表只读查询未读 `missed`/`error`/`attention`，无 Schema 迁移 | `run_events`（只读查询） | 修复未读 `attention` 卡死胶囊琥珀色 | macOS arm64，本地 Release | 84/84 测试与实机清零验收通过 |
+| `20261130-todo-stale-autocomplete` | 2026-11-30 18:00 +08:00 | `app_settings` 新增 `todo_auto_complete_enabled`、`todo_auto_complete_days`、`todo_first_seen_at` 键值（无 Schema 迁移） | `app_settings`、`每日待办.md` | 可配置待办超时自动消项 | macOS arm64，本地工作区 | `TodoStaleCoreTests` 7/7 通过 |
 
 ---
 

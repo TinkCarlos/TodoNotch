@@ -8,7 +8,7 @@ struct RetryConfirmState: Equatable {
 }
 
 enum SettingsField: Hashable {
-    case vaultPath, dndStart, dndEnd, webhookURL
+    case vaultPath, dndStart, dndEnd, todoAutoCompleteDays, webhookURL
 }
 
 @MainActor
@@ -35,6 +35,16 @@ final class AppViewModel: ObservableObject {
             if !config.webhookEnabled, openSettingsDropdownID == "webhookKind" {
                 openSettingsDropdownID = nil
             }
+            if config.todoAutoCompleteDays != lastSyncedAutoCompleteDays {
+                lastSyncedAutoCompleteDays = config.todoAutoCompleteDays
+                todoAutoCompleteDaysDraft = "\(config.todoAutoCompleteDays)"
+                todoAutoCompleteErrorMsg = ""
+            }
+            if !oldValue.todoAutoCompleteEnabled && config.todoAutoCompleteEnabled,
+               TodoStalePolicy.parseDays(todoAutoCompleteDaysDraft, lang: activeLanguage).days == nil {
+                todoAutoCompleteDaysDraft = "\(config.todoAutoCompleteDays)"
+                todoAutoCompleteErrorMsg = ""
+            }
         }
     }
     @Published var activeLanguage: AppLanguage = .zhHans
@@ -57,6 +67,8 @@ final class AppViewModel: ObservableObject {
     @Published var settingsStatusMsg: String = ""
     @Published var settingsStatusIsError: Bool = false
     @Published var dndErrorMsg: String = ""
+    @Published var todoAutoCompleteDaysDraft: String = "\(TodoStalePolicy.defaultDays)"
+    @Published var todoAutoCompleteErrorMsg: String = ""
     @Published var openSettingsDropdownID: String?
     @Published var isRefreshing: Bool = false
     @Published var saveFeedbackActive: Bool = false
@@ -100,8 +112,13 @@ final class AppViewModel: ObservableObject {
     private var pendingStartReceipts: [String: UUID] = [:]
     private var isPollingTodoCompletions = false
     private var todoPollFingerprints: [String: String] = [:]
+    private var lastSyncedAutoCompleteDays: Int = TodoStalePolicy.defaultDays
+    private var isExpiringStaleTodos = false
+    private var pendingStaleExpireTrigger: String?
+    private var todoFirstSeenByKey: [String: Int64] = [:]
     private static let todoPollIntervalTicks = 100
     private static let todoPollFingerprintsSettingKey = "todo_poll_fingerprints"
+    private static let todoFirstSeenSettingKey = "todo_first_seen_at"
 
     var personalTodosOpen: [TodoItem] { todos.filter { $0.section == "personal" && !$0.done } }
     var projectTodosOpen: [TodoItem] { todos.filter { $0.section == "project" && !$0.done } }
@@ -178,8 +195,11 @@ final class AppViewModel: ObservableObject {
         self.pushDispatcher = PushDispatcher(store: store, secrets: secrets)
         self.installer = LmemoryInstallerService(homeDir: discovery.homeDir, store: store)
         self.config = store.loadConfig()
+        self.lastSyncedAutoCompleteDays = config.todoAutoCompleteDays
+        self.todoAutoCompleteDaysDraft = "\(config.todoAutoCompleteDays)"
         self.activeLanguage = IPLanguageResolver.resolveEffective(mode: config.languageMode, detectedCountry: config.detectedIPCountry)
         self.health = LmemoryHealth(state: .unknown, detail: L10n.detectingHealth(activeLanguage))
+        loadTodoFirstSeen()
     }
 
     /// The signed app can exercise its actual UI without the daily store, Keychain, or background services.
@@ -239,6 +259,7 @@ final class AppViewModel: ObservableObject {
         )
         activeLanguage = resolved
         dndErrorMsg = ""
+        todoAutoCompleteErrorMsg = ""
         settingsStatusMsg = ""
         settingsStatusIsError = false
         settingsErrorField = nil
@@ -355,6 +376,9 @@ final class AppViewModel: ObservableObject {
                 if self.tickCounter % 10 == 0 {
                     self.runFullDiscovery(isInitialSeed: false)
                 }
+                if self.tickCounter == 1 || self.tickCounter % 20 == 0 {
+                    self.expireStaleTodosAsync(trigger: "timer")
+                }
                 if self.tickCounter % 20 == 0 {
                     self.checkMissedRuns()
                 }
@@ -390,6 +414,7 @@ final class AppViewModel: ObservableObject {
         dispatchesByKey = Dictionary(uniqueKeysWithValues: saved.map { ($0.todoKey, $0) })
         refreshDispatchHistory()
         reconcileDispatchesAsync()
+        expireStaleTodosAsync(trigger: "manual")
         pollTodoCompletionsAsync(trigger: "manual")
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.65) { [weak self] in
             self?.isRefreshing = false
@@ -557,6 +582,7 @@ final class AppViewModel: ObservableObject {
            let mt = (try? fm.attributesOfItem(atPath: todoPath)[.modificationDate]) as? Date,
            mt != lastTodoMtime {
             loadTodosMarkdown()
+            expireStaleTodosAsync(trigger: "file_change")
         }
         let legacyTrigger = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("projects/TodoNotch/.trigger").path
@@ -676,6 +702,170 @@ final class AppViewModel: ObservableObject {
             $0.status == .running || $0.status == .stopping
         }
         return stoppingKeys.union(active.map(\.todoKey))
+    }
+
+    // MARK: - Stale Todo Auto-Complete
+
+    func adjustTodoAutoCompleteDays(_ delta: Int) {
+        let current = TodoStalePolicy.parseDays(todoAutoCompleteDaysDraft, lang: activeLanguage).days
+            ?? TodoStalePolicy.clampDays(config.todoAutoCompleteDays)
+        let next = TodoStalePolicy.clampDays(current + delta)
+        lastSyncedAutoCompleteDays = next
+        config.todoAutoCompleteDays = next
+        todoAutoCompleteDaysDraft = "\(next)"
+        todoAutoCompleteErrorMsg = ""
+        if settingsErrorField == .todoAutoCompleteDays {
+            settingsErrorField = nil
+        }
+    }
+
+    private func loadTodoFirstSeen() {
+        guard let raw = store.getAllSettings()[Self.todoFirstSeenSettingKey],
+              let data = raw.data(using: .utf8),
+              let map = try? JSONDecoder().decode([String: Int64].self, from: data) else {
+            return
+        }
+        todoFirstSeenByKey = map
+    }
+
+    private func persistTodoFirstSeen(_ map: [String: Int64]) -> Bool {
+        guard let data = try? JSONEncoder().encode(map),
+              let json = String(data: data, encoding: .utf8),
+              store.setSetting(Self.todoFirstSeenSettingKey, value: json) else {
+            return false
+        }
+        todoFirstSeenByKey = map
+        return true
+    }
+
+    func expireStaleTodosAsync(
+        trigger: String,
+        now: Int64? = nil,
+        sessionMtimeResolver: TodoStaleExpiration.SessionMtimeResolver? = nil,
+        onComplete: (@MainActor (TodoStaleExpirationResult?) -> Void)? = nil
+    ) {
+        guard canPersistLocalRuns, config.todoAutoCompleteEnabled, sleepStartedAt == nil else {
+            onComplete?(nil)
+            return
+        }
+        let path = todoMarkdownPath
+        guard !path.isEmpty, FileManager.default.fileExists(atPath: path) else {
+            onComplete?(nil)
+            return
+        }
+        if isExpiringStaleTodos {
+            pendingStaleExpireTrigger = trigger
+            onComplete?(nil)
+            return
+        }
+        guard let initialRunningKeys = try? runningTodoKeysForWrite() else {
+            store.appendAudit(action: "todo_stale_auto_complete", target: path, result: "error",
+                              detail: "[\(trigger)] cannot read dispatch state")
+            onComplete?(nil)
+            return
+        }
+
+        isExpiringStaleTodos = true
+        let days = config.todoAutoCompleteDays
+        let dispatchesSnapshot = dispatchesByKey
+        let firstSeenSnapshot = todoFirstSeenByKey
+        let vault = URL(fileURLWithPath: path).deletingLastPathComponent().deletingLastPathComponent().path
+        let home = discovery.homeDir
+        let effectiveNow = now ?? Int64(Date().timeIntervalSince1970)
+        let resolver = sessionMtimeResolver ?? TodoStaleExpiration.resolveLatestSessionMtime
+        let dbStore = store
+
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let outcome = Result {
+                try TodoStaleExpiration.expireStaleTodos(
+                    path: path,
+                    enabled: true,
+                    days: days,
+                    dispatchesByKey: dispatchesSnapshot,
+                    firstSeenByKey: firstSeenSnapshot,
+                    vaultPath: vault,
+                    homeDir: home,
+                    now: effectiveNow,
+                    sessionMtimeResolver: resolver,
+                    runningTodoKeys: {
+                        guard let persisted = dbStore.listTodoDispatchesChecked() else {
+                            throw CocoaError(.fileReadUnknown)
+                        }
+                        let liveActive = persisted.filter { $0.status == .running || $0.status == .stopping }.map(\.todoKey)
+                        return initialRunningKeys.union(liveActive)
+                    }
+                )
+            }
+            Task { @MainActor [weak self] in
+                guard let self else {
+                    onComplete?(nil)
+                    return
+                }
+                self.finishStaleTodoExpiration(
+                    path: path,
+                    trigger: trigger,
+                    days: days,
+                    result: outcome,
+                    onComplete: onComplete
+                )
+            }
+        }
+    }
+
+    private func finishStaleTodoExpiration(
+        path: String,
+        trigger: String,
+        days: Int,
+        result: Result<TodoStaleExpirationResult, Error>,
+        onComplete: (@MainActor (TodoStaleExpirationResult?) -> Void)?
+    ) {
+        isExpiringStaleTodos = false
+        let nextTrigger = pendingStaleExpireTrigger
+        pendingStaleExpireTrigger = nil
+
+        var completedResult: TodoStaleExpirationResult?
+        switch result {
+        case .success(let res):
+            completedResult = res
+            var auditStatus = "ok"
+            if path == todoMarkdownPath {
+                if res.firstSeenChanged && !persistTodoFirstSeen(res.updatedFirstSeen) {
+                    auditStatus = "error"
+                }
+                if !res.completedKeys.isEmpty {
+                    let labels = todos.filter { res.completedKeys.contains($0.todoKey) }.map { item in
+                        item.project.isEmpty ? TodoMarkdownParser.todoMainText(item.text) : "[\(item.project)]"
+                    }
+                    selectedTodoKeys.subtract(res.completedKeys)
+                    loadTodosMarkdown()
+                    recomputeRobot()
+                    if !isDNDActiveNow() {
+                        triggerLightToast(
+                            title: L10n.staleAutoCompletedTodosTitle(res.completedKeys.count, activeLanguage),
+                            summary: L10n.autoCompletedTodosSummary(labels, activeLanguage)
+                        )
+                    }
+                }
+            }
+            store.appendAudit(
+                action: "todo_stale_auto_complete",
+                target: path,
+                result: auditStatus,
+                detail: "[\(trigger)] days=\(days) completed=\(res.completedKeys.count)"
+            )
+        case .failure(let error):
+            store.appendAudit(
+                action: "todo_stale_auto_complete",
+                target: path,
+                result: "error",
+                detail: "[\(trigger)] failed: \(type(of: error))"
+            )
+        }
+
+        onComplete?(completedResult)
+        if let nextTrigger {
+            expireStaleTodosAsync(trigger: nextTrigger)
+        }
     }
 
     func pollTodoCompletionsAsync(trigger: String) {
@@ -1702,6 +1892,24 @@ final class AppViewModel: ObservableObject {
             return settingsSaveFailed(err, field: endIsInvalid ? .dndEnd : .dndStart)
         }
         dndErrorMsg = ""
+        if config.todoAutoCompleteEnabled {
+            let parsed = TodoStalePolicy.parseDays(todoAutoCompleteDaysDraft, lang: activeLanguage)
+            guard let days = parsed.days else {
+                let err = parsed.error ?? L10n.todoAutoCompleteDaysError(activeLanguage)
+                todoAutoCompleteErrorMsg = err
+                return settingsSaveFailed(err, field: .todoAutoCompleteDays)
+            }
+            todoAutoCompleteErrorMsg = ""
+            lastSyncedAutoCompleteDays = days
+            config.todoAutoCompleteDays = days
+            todoAutoCompleteDaysDraft = "\(days)"
+        } else {
+            todoAutoCompleteErrorMsg = ""
+            let clamped = TodoStalePolicy.clampDays(config.todoAutoCompleteDays)
+            lastSyncedAutoCompleteDays = clamped
+            config.todoAutoCompleteDays = clamped
+            todoAutoCompleteDaysDraft = "\(clamped)"
+        }
         guard canPersistLocalRuns else { return settingsSaveFailed(L10n.settingsSaveFailed(activeLanguage)) }
 
         let draft = webhookURLDraft
@@ -1738,6 +1946,9 @@ final class AppViewModel: ObservableObject {
         settingsStatusMsg = L10n.settingsSavedNotice(activeLanguage)
         settingsStatusIsError = false
         triggerSaveButtonMorph()
+        if config.todoAutoCompleteEnabled {
+            expireStaleTodosAsync(trigger: "settings_save")
+        }
         return true
     }
 

@@ -660,7 +660,9 @@ public final class SQLiteStore: @unchecked Sendable {
             webhookEnabled: m["webhook_enabled"] == "1",
             webhookKind: WebhookKind(rawValue: m["webhook_kind"] ?? "") ?? .feishu,
             languageMode: LanguageMode(rawValue: m["language_mode"] ?? "") ?? .auto,
-            detectedIPCountry: m["detected_ip_country"] ?? ""
+            detectedIPCountry: m["detected_ip_country"] ?? "",
+            todoAutoCompleteEnabled: m["todo_auto_complete_enabled"] != "0",
+            todoAutoCompleteDays: m["todo_auto_complete_days"].flatMap(Int.init).map(TodoStalePolicy.clampDays) ?? TodoStalePolicy.defaultDays
         )
     }
 
@@ -713,6 +715,9 @@ public final class SQLiteStore: @unchecked Sendable {
     private func saveConfigLocked(
         _ cfg: AppConfig, credential: (url: String, secrets: SecretStoreProtocol)? = nil
     ) throws -> Bool {
+        guard (TodoStalePolicy.minDays...TodoStalePolicy.maxDays).contains(cfg.todoAutoCompleteDays) else {
+            return false
+        }
         let values = [
             ("vault_path", cfg.vaultPath),
             ("onboarding_done", cfg.onboardingDone ? "1" : "0"),
@@ -724,7 +729,9 @@ public final class SQLiteStore: @unchecked Sendable {
             ("webhook_enabled", cfg.webhookEnabled ? "1" : "0"),
             ("webhook_kind", cfg.webhookKind.rawValue),
             ("language_mode", cfg.languageMode.rawValue),
-            ("detected_ip_country", cfg.detectedIPCountry)
+            ("detected_ip_country", cfg.detectedIPCountry),
+            ("todo_auto_complete_enabled", cfg.todoAutoCompleteEnabled ? "1" : "0"),
+            ("todo_auto_complete_days", String(cfg.todoAutoCompleteDays))
         ]
         do { try exec("BEGIN IMMEDIATE;") } catch { return false }
         var committed = false

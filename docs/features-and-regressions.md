@@ -26,6 +26,7 @@
 | 20261129-todo-cross-session | 2026-11-29 16:18 +08:00 | 同轮进行消项、进行中注记和新项目发现 | F-BASE-01 / F-BASE-02 | 用户确认三项 A 规则 | macOS arm64，本地工作区 | 46 项 Swift 和 Python 自测通过，独立复查 PASS，签名安装与启动/手动轮询实测通过 |
 | 20261129-codex-todo-feedback | 2026-11-29 | 待办运行状态及 Codex 原会话跳转反馈 | 普通待办 | Codex 待办执行状态与锁提示 | macOS 本地 | 定向测试结果见下文 |
 | `20261129-unread-attention-clear` | 2026-11-29 17:38 +08:00 | `SQLiteStore.listUnreadAlertEvents` 统一全表查询未读 `missed`/`error`/`attention`（突破 80 条缓存截断）并作为 `unreadAlertEvents` 与 `RobotStateMachine` 的唯一数据源；未完成页告警区新增琥珀色 `attention` 卡片、单条已阅及顶部「全部已阅」按钮，顶栏告警胶囊直达未完成页 | AC-02、AC-UI-20261127 | 修复未读 `attention` 无已读入口导致顶部胶囊常驻卡在琥珀色 | 本地 Release `/Applications/TodoNotch.app`（`PID 1060`），macOS arm64 | 4 组测试 84/84 通过；实机点击单条打勾（`8 → 7`）与「全部已阅」（`7 → 0`）后胶囊恢复蓝紫工作量脸，启动「每日 9 点跨项目待办提醒」期间顶部胶囊与面板头部机器人均变天蓝，停止后回归蓝紫 |
+| `20261130-stale-todo-autocomplete` | 2026-11-30 18:02 +08:00 | 新增可配置「待办超时消项」设置（默认开启、2 天，范围 1–7 天，步进器 + 输入校验与 SQLite 持久化）；后台在启动第 1 个 tick、每 60 秒、文件变更、手动刷新与保存设置时，基于全部关联会话 mtime、派发时间、来源尾注日期与无日期首次发现时间检查未完成个人及项目待办，加锁自动勾选并记入 `audit_logs` | `F-BASE-02`, `AC-UI-20261127` | 用户要求支持可配置未推进待办超时自动消项 | macOS arm64 本地工作区 | `TodoStale|BlueVioletUITests|TodoCrossSessionPollTests|TodoNotchRecoveryTests` 42/42 通过；独立验签与隔离弹窗渲染待 `@verifier` 复核 |
 
 ---
 
@@ -133,3 +134,9 @@
 - 在「微信表情包」真实样本卡片右侧或对话抽屉点击「在 Codex 打开」。核对 TodoNotch 跳转提示、同一桌面会话及历史。不重新派发，不创建聊天分支。若桌面仍残留写入冲突提示，使用客户端「重试」。
 - `swift test --filter 'CodexTodoFeedbackTests|DesktopNavigationTests|RetryExecutionTests/(testLegacyUnconfirmedFailureBlocksManualAndRetryAndSurvivesTrim|testSameParentAcrossConnectionsAndEntrypointsLaunchesOnce)'` 覆盖卡片、桌面链接、待确认及重复派发保护。改前实机验证由电脑操作工具拒绝读取 Codex 桌面窗口，有旧锁记录和装机资源证据，未确认同路由是否自动重试。
 - 本机回查：14 项过滤测试零失败。17:09 的签名运行包含本轮已审增量。电脑操作实测 A/B 同屏区分，A 的原会话入口显示运行已结束及重试指引。验收前后 A 的派发记录和审计条目一致。Codex 桌面窗口的工具权限受限，原会话历史及「重试」读回待核对。
+
+## 待办超时自动消项
+
+- 设置页新增「待办超时消项」分区（默认开启、阈值 `2` 天，支持 `1–7` 天整数输入与 `-` / `+` 步进调整）；非法输入定位到 `.todoAutoCompleteDays` 并阻断 SQLite 写入，关闭开关时不阻塞保存且按 `1–7` 夹逼，保存有效设置后立即触发检查。
+- 范围覆盖未完成的个人与项目待办，跳过 `running` / `stopping`、重复 key 及已勾选条目；最近活跃时间取同项目派发记录与全部关联会话（transcript 优先、摘录回退）最新 mtime、来源尾注日期（排除正文日期）及手动无日期条目的首次发现时间（`todo_first_seen_at`）。写回复用 `TodoMarkdownFile.update` 文件锁与运行时复核，仅在非勿扰下展示轻提示并写入 `todo_stale_auto_complete` 审计日志。
+- 定向命令：`swift test --filter 'TodoStale|BlueVioletUITests|TodoCrossSessionPollTests|TodoNotchRecoveryTests'`（42/42 通过，含 `TodoStaleCoreTests` 7 项与 `TodoStaleUITests` 6 项及中英文设置页 `ImageRenderer` 离屏渲染）。

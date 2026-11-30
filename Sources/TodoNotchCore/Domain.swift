@@ -396,6 +396,8 @@ public struct AppConfig: Equatable, Sendable {
     public var webhookKind: WebhookKind
     public var languageMode: LanguageMode
     public var detectedIPCountry: String
+    public var todoAutoCompleteEnabled: Bool
+    public var todoAutoCompleteDays: Int
 
     public init(
         vaultPath: String = "",
@@ -408,7 +410,9 @@ public struct AppConfig: Equatable, Sendable {
         webhookEnabled: Bool = false,
         webhookKind: WebhookKind = .feishu,
         languageMode: LanguageMode = .auto,
-        detectedIPCountry: String = ""
+        detectedIPCountry: String = "",
+        todoAutoCompleteEnabled: Bool = true,
+        todoAutoCompleteDays: Int = TodoStalePolicy.defaultDays
     ) {
         self.vaultPath = vaultPath
         self.onboardingDone = onboardingDone
@@ -421,6 +425,8 @@ public struct AppConfig: Equatable, Sendable {
         self.webhookKind = webhookKind
         self.languageMode = languageMode
         self.detectedIPCountry = detectedIPCountry
+        self.todoAutoCompleteEnabled = todoAutoCompleteEnabled
+        self.todoAutoCompleteDays = todoAutoCompleteDays
     }
 }
 

@@ -288,13 +288,19 @@ struct MainOverlayView: View {
     @Namespace private var tabNS
     @Namespace private var filterNS
 
-    @State private var activeTab = 0
+    @State private var activeTab: Int
     @State private var expandedTaskKey: String? = nil
     @State private var expandedPausedSources: Set<TaskSource> = []
     @FocusState private var settingsFieldFocus: SettingsField?
     @State private var healthHovered = false
     @State private var selectedSourceFilter: TaskSource? = nil
     @State private var refreshSpinCount = 0
+
+    init(vm: AppViewModel, initialTab: Int = 0, onClose: @escaping @MainActor () -> Void) {
+        self.vm = vm
+        self.onClose = onClose
+        self._activeTab = State(initialValue: initialTab)
+    }
 
     private var lang: AppLanguage { vm.activeLanguage }
 
@@ -1736,6 +1742,8 @@ struct MainOverlayView: View {
                         hairlineDivider
                         dndDisplaySettings(scroll)
                         hairlineDivider
+                        todoAutoCompleteSettings
+                        hairlineDivider
                         webhookSettings(scroll)
                     }
                     .padding(.horizontal, 16)
@@ -1898,6 +1906,90 @@ struct MainOverlayView: View {
                          selection: $vm.config.screenMode, options: screenOptions, scroll: scroll)
                 .padding(.top, 3)
         }
+    }
+
+    private var todoAutoCompleteSettings: some View {
+        let enabled = vm.config.todoAutoCompleteEnabled
+        let parsedDays = TodoStalePolicy.parseDays(vm.todoAutoCompleteDaysDraft, lang: lang).days
+            ?? vm.config.todoAutoCompleteDays
+        return VStack(alignment: .leading, spacing: 6) {
+            sectionLabel(icon: "clock.badge.checkmark", title: L10n.todoAutoCompleteSection(lang),
+                         count: 0, color: ThemeA.cobaltText)
+
+            DarkCheckbox(title: L10n.todoAutoCompleteToggle(lang), isOn: $vm.config.todoAutoCompleteEnabled)
+                .accessibilityIdentifier("settings-todo-autocomplete-toggle")
+
+            HStack(spacing: 7) {
+                Text(L10n.todoAutoCompleteDaysLabel(lang))
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(ThemeA.textSecondary)
+
+                stepperButton(
+                    systemImage: "minus",
+                    help: L10n.todoAutoCompleteDecreaseHelp(lang),
+                    accessibilityId: "settings-todo-autocomplete-decrease",
+                    disabled: !enabled || parsedDays <= TodoStalePolicy.minDays
+                ) {
+                    vm.adjustTodoAutoCompleteDays(-1)
+                }
+
+                settingsInput(.todoAutoCompleteDays, label: L10n.todoAutoCompleteDaysLabel(lang)) {
+                    TextField("\(TodoStalePolicy.defaultDays)", text: $vm.todoAutoCompleteDaysDraft)
+                        .multilineTextAlignment(.center)
+                }
+                .frame(width: 44)
+                .disabled(!enabled)
+                .accessibilityIdentifier("settings-todo-autocomplete-days")
+
+                stepperButton(
+                    systemImage: "plus",
+                    help: L10n.todoAutoCompleteIncreaseHelp(lang),
+                    accessibilityId: "settings-todo-autocomplete-increase",
+                    disabled: !enabled || parsedDays >= TodoStalePolicy.maxDays
+                ) {
+                    vm.adjustTodoAutoCompleteDays(1)
+                }
+
+                Text(L10n.todoAutoCompleteDaysUnit(lang))
+                    .font(.system(size: 11))
+                    .foregroundStyle(ThemeA.textSecondary)
+            }
+            .opacity(enabled ? 1.0 : 0.48)
+
+            Text(L10n.todoAutoCompleteHint(lang))
+                .font(.system(size: 10))
+                .foregroundStyle(ThemeA.textMuted)
+                .fixedSize(horizontal: false, vertical: true)
+
+            if !vm.todoAutoCompleteErrorMsg.isEmpty {
+                Text(vm.todoAutoCompleteErrorMsg)
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(ThemeA.coralRed)
+            }
+        }
+    }
+
+    private func stepperButton(
+        systemImage: String,
+        help: String,
+        accessibilityId: String,
+        disabled: Bool,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            Image(systemName: systemImage)
+                .font(.system(size: 10.5, weight: .semibold))
+                .foregroundStyle(disabled ? ThemeA.textMuted : ThemeA.textPrimary)
+                .frame(width: 26, height: 26)
+                .background(.white.opacity(disabled ? 0.025 : 0.055), in: RoundedRectangle(cornerRadius: 7))
+                .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(ThemeA.controlBorder))
+                .contentShape(RoundedRectangle(cornerRadius: 7))
+        }
+        .buttonStyle(TactilePressStyle())
+        .disabled(disabled)
+        .help(help)
+        .accessibilityLabel(help)
+        .accessibilityIdentifier(accessibilityId)
     }
 
     private func webhookSettings(_ scroll: ScrollViewProxy) -> some View {

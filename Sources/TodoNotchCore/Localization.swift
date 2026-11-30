@@ -425,6 +425,33 @@ public enum L10n {
         lang == .zhHans ? "锁定：\(name)" : "Lock: \(name)"
     }
 
+    public static func todoAutoCompleteSection(_ lang: AppLanguage) -> String {
+        lang == .zhHans ? "待办超时消项" : "Stale Todo Auto-Complete"
+    }
+    public static func todoAutoCompleteToggle(_ lang: AppLanguage) -> String {
+        lang == .zhHans ? "超时未推进自动消项" : "Auto-complete stale todos"
+    }
+    public static func todoAutoCompleteDaysLabel(_ lang: AppLanguage) -> String {
+        lang == .zhHans ? "超时天数" : "Stale threshold"
+    }
+    public static func todoAutoCompleteDaysUnit(_ lang: AppLanguage) -> String {
+        lang == .zhHans ? "天" : "days"
+    }
+    public static func todoAutoCompleteHint(_ lang: AppLanguage) -> String {
+        lang == .zhHans
+            ? "按最近关联会话或来源日期满设定天数后自动勾选（1–7 天，手动无日期条目按首次发现起算）"
+            : "Checks off open personal & project todos after inactive days from latest session or source date (1–7 days; dateless items start when first seen)"
+    }
+    public static func todoAutoCompleteDaysError(_ lang: AppLanguage) -> String {
+        lang == .zhHans ? "超时天数须为 1 到 7 之间的整数" : "Stale threshold must be a whole number from 1 to 7"
+    }
+    public static func todoAutoCompleteDecreaseHelp(_ lang: AppLanguage) -> String {
+        lang == .zhHans ? "减少超时天数" : "Decrease stale days"
+    }
+    public static func todoAutoCompleteIncreaseHelp(_ lang: AppLanguage) -> String {
+        lang == .zhHans ? "增加超时天数" : "Increase stale days"
+    }
+
     public static func pushSection(_ lang: AppLanguage) -> String { lang == .zhHans ? "离席推送" : "Away Push" }
     public static func webhookKindLabel(_ lang: AppLanguage) -> String { lang == .zhHans ? "Webhook 类型" : "Webhook Type" }
     public static func webhookPlaceholder(_ lang: AppLanguage) -> String { "https:// Webhook URL" }
@@ -604,6 +631,12 @@ public enum L10n {
         lang == .zhHans
             ? "自动消项 \(count) 条待办"
             : "Auto-completed \(count) todo\(count == 1 ? "" : "s")"
+    }
+
+    public static func staleAutoCompletedTodosTitle(_ count: Int, _ lang: AppLanguage) -> String {
+        lang == .zhHans
+            ? "超时自动消项 \(count) 条待办"
+            : "Auto-completed \(count) stale todo\(count == 1 ? "" : "s")"
     }
 
     public static func autoCompletedTodosSummary(_ labels: [String], _ lang: AppLanguage) -> String {
